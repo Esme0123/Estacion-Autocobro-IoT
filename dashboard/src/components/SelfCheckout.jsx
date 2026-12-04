@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo } from 'react'
+import { useState, useEffect, useMemo, useRef } from 'react'
 import {
   Barcode,
   Radio,
@@ -18,13 +18,22 @@ import {
   LogOut,
   RefreshCw,
   Sparkles,
-  HelpCircle
+  HelpCircle,
+  Eye,
+  Camera,
+  Settings
 } from 'lucide-react'
-import { supabase, recordCompletedPurchase } from '../supabaseClient'
+import { supabase, recordCompletedPurchase, insertSensorReading } from '../supabaseClient'
 import { ROLE, normalizeRole } from '../utils/roles'
 import SplitFlapText from './SplitFlapText'
+import GlassIcon from './GlassIcon'
 import TiltedCard from './TiltedCard'
 import './SelfCheckout.css'
+
+const DEFAULT_VISION_API_URL =
+  (import.meta.env.VITE_VISION_API_URL || 'http://127.0.0.1:8080').replace(/\/+$/, '')
+const VISION_URL_STORAGE_KEY = 'vision_api_url'
+const VISION_ALERT_THRESHOLD = 0.72
 
 // Generador de sonidos limpios con Web Audio API para simular el hardware
 function playBeep(freq = 880, type = 'sine', duration = 0.12) {
@@ -43,6 +52,28 @@ function playBeep(freq = 880, type = 'sine', duration = 0.12) {
     osc.start()
     osc.stop(ctx.currentTime + duration)
   } catch {}
+}
+
+function VisionRiskBar({ label, value, tone = 'coral' }) {
+  const pct = Math.round(Math.min(1, Math.max(0, value)) * 100)
+  return (
+    <div className={`vision-risk-bar tone-${tone}`}>
+      <div className="vision-risk-head">
+        <span>{label}</span>
+        <strong>{pct}%</strong>
+      </div>
+      <div
+        className="vision-risk-track"
+        role="progressbar"
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={pct}
+        aria-label={label}
+      >
+        <div className="vision-risk-fill" style={{ width: `${pct}%` }} />
+      </div>
+    </div>
+  )
 }
 
 export default function SelfCheckout({ products, onStockUpdated, role, onShowTutorial }) {
@@ -69,6 +100,28 @@ export default function SelfCheckout({ products, onStockUpdated, role, onShowTut
   // Sensores de salida (Magnético / Proximidad)
   const [exitDetected, setExitDetected] = useState(false)
   const [toast, setToast] = useState(null)
+
+  // -------------------------------------------------------------
+  // VISIÓN ARTIFICIAL (YOLO11 + PoseLift tren superior)
+  // -------------------------------------------------------------
+  const [visionApiUrl, setVisionApiUrl] = useState(() => {
+    try {
+      const saved = localStorage.getItem(VISION_URL_STORAGE_KEY)
+      if (saved) return saved.replace(/\/+$/, '')
+    } catch {}
+    return DEFAULT_VISION_API_URL
+  })
+  const [visionUrlInput, setVisionUrlInput] = useState(visionApiUrl)
+  const [showVisionConfig, setShowVisionConfig] = useState(false)
+  const [visionStatus, setVisionStatus] = useState(null)
+  const [visionAlerts, setVisionAlerts] = useState([])
+  const [latestAlert, setLatestAlert] = useState(null)
+  const [visionOnline, setVisionOnline] = useState(false)
+  const [showFeed, setShowFeed] = useState(false)
+  const [videoError, setVideoError] = useState(false)
+  const [feedNonce, setFeedNonce] = useState(0)
+  const [visionAlertDismissed, setVisionAlertDismissed] = useState(false)
+  const lastVisionAlertRef = useRef(false)
 
   const showToast = (message, type = 'success') => {
     setToast({ message, type })
@@ -107,6 +160,16 @@ export default function SelfCheckout({ products, onStockUpdated, role, onShowTut
     ? 'PESO EXACTO'
     : lastCartProductName || 'ESPERANDO TAG'
 
+  // Telemetría de visión artificial
+  const fusedRisk = visionStatus?.fused_risk ?? 0
+  const poseProb = visionStatus?.pose_prob ?? 0
+  const visionFps = Number(visionStatus?.fps ?? 0)
+  const visionAction = visionStatus?.main_action || 'EN ESPERA'
+  const isVisionAlert =
+    visionStatus?.action_level === 'alert' || fusedRisk >= VISION_ALERT_THRESHOLD
+  const visionBlocking = isVisionAlert && !visionAlertDismissed
+  const visionRiskPct = Math.round(Math.min(1, Math.max(0, fusedRisk)) * 100)
+
   const paymentReached = step === 'PAYMENT' || step === 'EXIT'
   const exitReached = step === 'EXIT'
 
@@ -130,6 +193,130 @@ export default function SelfCheckout({ products, onStockUpdated, role, onShowTut
       supabase.removeChannel(channel)
     }
   }, [products, cart, expectedTotalWeightG])
+
+  // Polling silencioso del microservicio de Visión IA (no rompe la caja si está apagado)
+  useEffect(() => {
+    let cancelled = false
+    let timer = null
+
+    async function pollVisionStatus() {
+      try {
+        const res = await fetch(`${visionApiUrl}/api/status`, { cache: 'no-store' })
+        if (!res.ok) throw new Error('vision-status')
+        const data = await res.json()
+        if (cancelled) return
+        setVisionStatus(data)
+        setVisionOnline(true)
+      } catch {
+        if (cancelled) return
+        setVisionOnline(false)
+        setVisionStatus(null)
+        lastVisionAlertRef.current = false
+      } finally {
+        if (!cancelled) timer = setTimeout(pollVisionStatus, 400)
+      }
+    }
+
+    pollVisionStatus()
+
+    return () => {
+      cancelled = true
+      if (timer) clearTimeout(timer)
+    }
+  }, [visionApiUrl])
+
+  // Al dispararse una nueva alerta: evidencia + beep + registro en Supabase
+  useEffect(() => {
+    if (!visionStatus) return
+
+    if (visionStatus.action_level !== 'alert') {
+      lastVisionAlertRef.current = false
+      return
+    }
+
+    if (lastVisionAlertRef.current) return
+    lastVisionAlertRef.current = true
+    playBeep(260, 'sawtooth', 0.2)
+
+    let cancelled = false
+    ;(async () => {
+      let evidenceUrl = null
+      try {
+        const res = await fetch(`${visionApiUrl}/api/alerts`, { cache: 'no-store' })
+        if (res.ok) {
+          const data = await res.json()
+          const items = Array.isArray(data?.alerts) ? data.alerts : []
+          if (!cancelled) {
+            setVisionAlerts(items)
+            setLatestAlert(items[0] || null)
+          }
+          evidenceUrl = items[0]?.evidence_url || null
+        }
+      } catch {}
+
+      if (cancelled) return
+
+      await insertSensorReading({
+        sensor_type: 'vision_ia',
+        numeric_value: Math.round((visionStatus.fused_risk || 0) * 100),
+        metadata: {
+          origen: 'yolo11_poselift',
+          accion: visionStatus.main_action,
+          pose_prob: visionStatus.pose_prob,
+          evidence_url: evidenceUrl
+        }
+      })
+    })()
+
+    return () => {
+      cancelled = true
+    }
+  }, [visionStatus?.action_level, visionApiUrl])
+
+  // Si la alerta baja, se rearma la vigilancia para una próxima detección
+  useEffect(() => {
+    if (!isVisionAlert) setVisionAlertDismissed(false)
+  }, [isVisionAlert])
+
+  function saveVisionUrl(event) {
+    event.preventDefault()
+    const cleaned = visionUrlInput.trim().replace(/\/+$/, '')
+    if (!cleaned) return
+    setVisionApiUrl(cleaned)
+    setVisionUrlInput(cleaned)
+    setShowVisionConfig(false)
+    setVideoError(false)
+    setVisionStatus(null)
+    setVisionOnline(false)
+    lastVisionAlertRef.current = false
+    try {
+      localStorage.setItem(VISION_URL_STORAGE_KEY, cleaned)
+    } catch {}
+    showToast('✓ URL de Cámara IA actualizada')
+  }
+
+  function resetVisionUrl() {
+    setVisionUrlInput(DEFAULT_VISION_API_URL)
+    setVisionApiUrl(DEFAULT_VISION_API_URL)
+    setShowVisionConfig(false)
+    setVideoError(false)
+    setVisionStatus(null)
+    setVisionOnline(false)
+    lastVisionAlertRef.current = false
+    try {
+      localStorage.removeItem(VISION_URL_STORAGE_KEY)
+    } catch {}
+  }
+
+  function toggleVisionFeed() {
+    setShowFeed((prev) => {
+      if (!prev) {
+        setVideoError(false)
+        setFeedNonce((n) => n + 1)
+      }
+      return !prev
+    })
+  }
 
   function handleIncomingReading(reading) {
     if (!reading) return
@@ -246,7 +433,7 @@ export default function SelfCheckout({ products, onStockUpdated, role, onShowTut
   // PROCESO DE PAGO Y DESCUENTO DE STOCK
   // -------------------------------------------------------------
   async function handleConfirmPayment() {
-    if (cart.length === 0) return
+    if (cart.length === 0 || visionBlocking) return
     setIsProcessingPay(true)
 
     try {
@@ -518,6 +705,137 @@ export default function SelfCheckout({ products, onStockUpdated, role, onShowTut
                 </button>
               </div>
             </div>
+
+            {/* ZONA VISIÓN ARTIFICIAL: ANTI-OCULTAMIENTO YOLO11 + POSE */}
+            <div className="vision-card">
+              <div className="vision-card-head">
+                <div className="vision-title-group">
+                  <GlassIcon icon={Eye} color="coral" size={42} label="Visión artificial" />
+                  <div className="vision-title-copy">
+                    <h2 className="panel-title vision-panel-title">
+                      3. Visión Artificial Anti-Ocultamiento (YOLO11 + Pose)
+                    </h2>
+                    <span className={`vision-status-pill ${visionOnline ? 'online' : 'offline'}`}>
+                      {visionOnline
+                        ? `● IA Activa (${visionFps.toFixed(1)} FPS)`
+                        : '○ Cámara IA en espera'}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="vision-head-actions">
+                  <button
+                    type="button"
+                    className="vision-icon-btn"
+                    onClick={() => {
+                      setShowVisionConfig((prev) => !prev)
+                      setVisionUrlInput(visionApiUrl)
+                    }}
+                    title="Configurar URL del microservicio de cámara IA"
+                  >
+                    <Settings size={14} />
+                    <span>URL Cámara IA</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="vision-icon-btn"
+                    onClick={toggleVisionFeed}
+                  >
+                    <Camera size={14} />
+                    <span>{showFeed ? 'Ocultar Cámara' : 'Ver Cámara'}</span>
+                  </button>
+                </div>
+              </div>
+
+              {showVisionConfig && (
+                <form className="vision-url-config" onSubmit={saveVisionUrl}>
+                  <input
+                    type="url"
+                    value={visionUrlInput}
+                    onChange={(e) => setVisionUrlInput(e.target.value)}
+                    placeholder="https://mi-tunel.trycloudflare.com"
+                    spellCheck={false}
+                  />
+                  <button type="submit" className="vision-url-save">Guardar</button>
+                  <button type="button" className="vision-url-reset" onClick={resetVisionUrl}>
+                    Restaurar
+                  </button>
+                </form>
+              )}
+
+              {isVisionAlert && (
+                <div className={`vision-alert-banner ${visionAlertDismissed ? 'dismissed' : ''}`}>
+                  <AlertTriangle size={20} className="vision-alert-icon" />
+                  <div className="vision-alert-copy">
+                    <strong>
+                      ⚠️ ALERTA IA: Posible ocultamiento de artículo detectado — Revise el carrito antes de pagar
+                    </strong>
+                    <span>
+                      Riesgo combinado {visionRiskPct}% · Acción: {visionAction}
+                      {visionAlerts.length > 0 ? ` · ${visionAlerts.length} alerta(s) registrada(s)` : ''}
+                      {latestAlert?.evidence_url ? ' · Evidencia disponible' : ''}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className="vision-alert-dismiss"
+                    onClick={() => {
+                      setVisionAlertDismissed(true)
+                      showToast('Alerta de visión verificada por supervisor')
+                    }}
+                  >
+                    Verificar / Descartar Alerta
+                  </button>
+                </div>
+              )}
+
+              {showFeed && (
+                <div className="vision-feed-frame">
+                  {videoError ? (
+                    <div className="vision-feed-placeholder">
+                      <Camera size={32} />
+                      <p>Cámara IA no disponible.</p>
+                      <span>Inicie el microservicio con:</span>
+                      <code>python -u app\server.py --source 0 --port 8080</code>
+                    </div>
+                  ) : (
+                    <img
+                      src={`${visionApiUrl}/video_feed?t=${feedNonce}`}
+                      alt="Feed Visión Artificial"
+                      onError={() => setVideoError(true)}
+                    />
+                  )}
+                </div>
+              )}
+
+              <div className="vision-telemetry">
+                <div className="vision-action-row">
+                  <span className="vision-action-label">Acción detectada</span>
+                  <SplitFlapText
+                    text={visionAction}
+                    size="sm"
+                    variant={isVisionAlert ? 'coral' : 'mint'}
+                    className="vision-action-flap"
+                    ariaLabel={`Acción detectada por IA: ${visionAction}`}
+                  />
+                </div>
+
+                <div className="vision-risk-bars">
+                  <VisionRiskBar label="Riesgo Combinado" value={fusedRisk} tone="coral" />
+                  <VisionRiskBar
+                    label="Anomalía Postural Tren Superior"
+                    value={poseProb}
+                    tone="peach"
+                  />
+                </div>
+              </div>
+
+              <p className="vision-footnote">
+                {visionOnline
+                  ? `Supervisión activa en ${visionApiUrl}. El ocultamiento de productos bloquea el pago.`
+                  : `Sin conexión con ${visionApiUrl}. La caja sigue operando con la báscula HX711.`}
+              </p>
+            </div>
           </div>
 
           {/* COLUMNA DERECHA: CARRITO DE COMPRAS Y TOTAL */}
@@ -630,14 +948,19 @@ export default function SelfCheckout({ products, onStockUpdated, role, onShowTut
               </div>
             </div>
 
-            {/* Botón de Proceder al Pago (Condicionado al peso válido) */}
+            {/* Botón de Proceder al Pago (Condicionado al peso y a la Visión IA) */}
             <button
               type="button"
-              disabled={!isWeightValid}
+              disabled={!isWeightValid || visionBlocking}
               onClick={() => setStep('PAYMENT')}
-              className={`pay-button ${isWeightValid ? 'ready' : 'waiting'}`}
+              className={`pay-button ${isWeightValid && !visionBlocking ? 'ready' : 'waiting'}`}
             >
-              {isWeightValid ? (
+              {visionBlocking ? (
+                <>
+                  <ShieldAlert size={18} />
+                  <span>Pago bloqueado por alerta de ocultamiento (IA)</span>
+                </>
+              ) : isWeightValid ? (
                 <>
                   <Sparkles size={18} />
                   <span>Proceder al Pago (Peso Correcto)</span>
@@ -720,6 +1043,13 @@ export default function SelfCheckout({ products, onStockUpdated, role, onShowTut
               </div>
             )}
 
+            {visionBlocking && (
+              <div className="vision-modal-warning">
+                <ShieldAlert size={16} />
+                <span>Pago bloqueado: posible ocultamiento detectado por Visión IA.</span>
+              </div>
+            )}
+
             <div style={{ display: 'flex', gap: 10, marginTop: 20 }}>
               <button
                 type="button"
@@ -735,7 +1065,7 @@ export default function SelfCheckout({ products, onStockUpdated, role, onShowTut
                 className="btn-primary confirm-payment-btn"
                 style={{ flex: 2 }}
                 onClick={handleConfirmPayment}
-                disabled={isProcessingPay}
+                disabled={isProcessingPay || visionBlocking}
               >
                 {isProcessingPay ? 'Procesando Transacción...' : `Confirmar Pago Bs. ${cartTotalAmount.toFixed(2)}`}
               </button>

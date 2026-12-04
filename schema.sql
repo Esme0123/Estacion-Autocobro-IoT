@@ -41,7 +41,7 @@ alter table public.products add column if not exists image_url text default 'ðŸ“
 create table if not exists public.sensor_readings (
     id            bigserial primary key,
     device_id     text not null default 'CAJA_IOT_01',
-    sensor_type   text not null, -- 'rc522', 'hx711', 'proximidad', 'magnetico'
+    sensor_type   text not null, -- 'rc522', 'hx711', 'proximidad', 'magnetico', 'vision_ia'
     numeric_value numeric(10, 2) default 0,
     rfid_uid      text,
     metadata      jsonb default '{}'::jsonb,

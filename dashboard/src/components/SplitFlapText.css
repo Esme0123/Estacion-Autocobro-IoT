@@ -68,6 +68,22 @@
   box-shadow: 0 1px 0 rgba(255, 255, 255, 0.6);
 }
 
+.split-flap-coral .split-flap-tile {
+  border-color: #f4a6a6;
+  border-bottom-color: #de7272;
+  background: linear-gradient(180deg, #ffe4e4 0%, #f4a6a6 100%);
+  color: #7a1f1f;
+  text-shadow: 0 1px 0 rgba(255, 255, 255, 0.7);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.8),
+    0 6px 12px -8px rgba(222, 114, 114, 0.55);
+}
+
+.split-flap-coral .split-flap-tile::after {
+  background: rgba(222, 114, 114, 0.45);
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.65);
+}
+
 .split-flap-sunny .split-flap-tile {
   border-color: #ffca88;
   border-bottom-color: #f4a261;

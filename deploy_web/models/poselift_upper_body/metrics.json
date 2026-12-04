@@ -1,0 +1,17 @@
+{
+  "mode": "upper_body_only",
+  "feature_dim": 96,
+  "train_windows": 79632,
+  "train_time_sec": 48.98,
+  "train_err_percentiles": {
+    "p50": 0.005858,
+    "p90": 0.016142,
+    "p95": 0.021184,
+    "p98": 0.029303
+  },
+  "frame_roc_auc": 0.5338,
+  "frame_pr_auc": 0.3772,
+  "eer": 0.4384,
+  "eer_threshold": 0.007165,
+  "best_f1": 0.4922
+}

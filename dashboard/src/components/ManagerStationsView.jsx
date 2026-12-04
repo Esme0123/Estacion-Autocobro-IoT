@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   Cpu,
   DoorClosed,
+  Eye,
   Gauge,
   LockKeyhole,
   Power,
@@ -28,7 +29,8 @@ const SENSOR_META = {
   rc522: { label: 'RC522', name: 'Lector RFID', Icon: Radio },
   hx711: { label: 'HX711', name: 'Báscula', Icon: Scale },
   proximidad: { label: 'Proximidad IR', name: 'Proximidad', Icon: Activity },
-  magnetico: { label: 'Magnético', name: 'Puerta', Icon: DoorClosed }
+  magnetico: { label: 'Magnético', name: 'Puerta', Icon: DoorClosed },
+  vision_ia: { label: 'Visión IA', name: 'Anti-Ocultamiento', Icon: Eye }
 }
 
 const STATUS_META = {
@@ -99,6 +101,7 @@ function describeReading(reading) {
   if (type === 'rc522') return reading?.rfid_uid ? `Tag ${reading.rfid_uid}` : 'Lectura de tag'
   if (type === 'proximidad') return value > 0 ? 'Presencia detectada' : 'Sin presencia'
   if (type === 'magnetico') return value > 0 ? 'Puerta abierta' : 'Puerta cerrada'
+  if (type === 'vision_ia') return value >= 72 ? `Ocultamiento ${value.toFixed(0)}%` : 'Sin anomalías'
   return '—'
 }
 
@@ -153,6 +156,7 @@ export default function ManagerStationsView({ realtimeOk }) {
 
         if (type === 'proximidad') next.presence = value > 0
         if (type === 'magnetico') next.doorOpen = value > 0
+        if (type === 'vision_ia' && value >= 72) next.status = 'alerta'
 
         return next
       })

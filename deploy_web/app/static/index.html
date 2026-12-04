@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Ocultamiento Vision — Monitor en Vivo</title>
+<style>
+  :root { --bg:#0f1218; --card:#171c26; --border:#273042; --text:#eef2f8; --muted:#9aa7bd; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family:"Segoe UI",system-ui,sans-serif; background:var(--bg); color:var(--text); }
+  header { display:flex; justify-content:space-between; align-items:center; padding:12px 20px; border-bottom:1px solid var(--border); background:#131822; }
+  header h1 { margin:0; font-size:17px; }
+  .badge { padding:4px 10px; border-radius:999px; font-size:12px; font-weight:600; background:#1f2937; color:#93c5fd; border:1px solid #334155; }
+  .layout { display:grid; grid-template-columns:minmax(0,1fr) 370px; gap:14px; padding:14px; max-width:1480px; margin:0 auto; }
+  @media (max-width:940px) { .layout { grid-template-columns:1fr; } }
+  .video-card { background:var(--card); border:1px solid var(--border); border-radius:12px; overflow:hidden; }
+  .video-wrap { background:#000; display:flex; justify-content:center; }
+  .video-wrap img { width:100%; max-height:74vh; object-fit:contain; display:block; }
+  .action-bar { padding:13px 16px; font-size:19px; font-weight:700; text-transform:uppercase; }
+  .lvl-normal { background:#14532d; color:#dcfce7; }
+  .lvl-info   { background:#1e3a8a; color:#dbeafe; }
+  .lvl-warn   { background:#92400e; color:#fef3c7; }
+  .lvl-alert  { background:#991b1b; color:#fee2e2; }
+  .panel { display:flex; flex-direction:column; gap:12px; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:14px; }
+  .card h2 { margin:0 0 9px; font-size:12px; text-transform:uppercase; letter-spacing:.7px; color:var(--muted); }
+  .big-action { font-size:19px; font-weight:700; padding:11px 13px; border-radius:9px; }
+  .meter { margin-bottom:9px; }
+  .meter-head { display:flex; justify-content:space-between; font-size:13px; margin-bottom:4px; }
+  .track { height:10px; background:#262f40; border-radius:999px; overflow:hidden; }
+  .fill { height:100%; width:0%; transition:width .15s linear; border-radius:999px; }
+  .stats { display:grid; grid-template-columns:repeat(4,1fr); gap:8px; text-align:center; }
+  .stat { background:#111620; border:1px solid var(--border); border-radius:8px; padding:7px 4px; }
+  .stat .num { font-size:19px; font-weight:700; }
+  .stat .lbl { font-size:11px; color:var(--muted); }
+  .controls { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+  button { cursor:pointer; border:1px solid #334155; background:#1f2937; color:var(--text); padding:9px; border-radius:8px; font-size:13px; font-weight:600; }
+  button:hover { background:#2b384c; }
+  .log { max-height:190px; overflow-y:auto; font-family:Consolas,monospace; font-size:12px; display:flex; flex-direction:column; gap:5px; }
+  .log-item { padding:5px 8px; background:#111620; border-radius:6px; border-left:3px solid #3b82f6; }
+  .log-item.alert { border-left-color:#ef4444; background:#261317; color:#fecaca; }
+  .msg { margin-top:8px; font-size:12px; color:#fde68a; min-height:16px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>OCULTAMIENTO VISION — Modo Tren Superior</h1>
+  <span id="gpu-badge" class="badge">Conectando...</span>
+</header>
+<div class="layout">
+  <div class="video-card">
+    <div class="video-wrap"><img src="/video_feed" alt="Cámara en vivo" /></div>
+    <div id="action-bar" class="action-bar lvl-normal">ACCIÓN: INICIANDO...</div>
+  </div>
+  <div class="panel">
+    <div class="card">
+      <h2>Qué está haciendo la persona</h2>
+      <div id="big-action" class="big-action lvl-normal">Iniciando modelos...</div>
+    </div>
+    <div class="card">
+      <h2>Niveles de riesgo</h2>
+      <div class="meter"><div class="meter-head"><span>Riesgo combinado</span><strong id="v-fused">0%</strong></div><div class="track"><div id="b-fused" class="fill"></div></div></div>
+      <div class="meter"><div class="meter-head"><span>Visual temporal (Zenodo)</span><strong id="v-vis">0%</strong></div><div class="track"><div id="b-vis" class="fill"></div></div></div>
+      <div class="meter" style="margin-bottom:0"><div class="meter-head"><span>Pose tren superior (PoseLift)</span><strong id="v-pose">0%</strong></div><div class="track"><div id="b-pose" class="fill"></div></div></div>
+    </div>
+    <div class="card">
+      <h2>Detecciones</h2>
+      <div class="stats">
+        <div class="stat"><div class="num" id="s-pers">0</div><div class="lbl">Personas</div></div>
+        <div class="stat"><div class="num" id="s-bags">0</div><div class="lbl">Bolsos</div></div>
+        <div class="stat"><div class="num" id="s-objs">0</div><div class="lbl">Objetos</div></div>
+        <div class="stat"><div class="num" id="s-alerts">0</div><div class="lbl">Alertas</div></div>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Controles</h2>
+      <div class="controls">
+        <button onclick="cmd('toggle_mirror')">Espejo ON/OFF</button>
+        <button onclick="cmd('toggle_pause')">Pausar / Reanudar</button>
+        <button onclick="cmd('snapshot')">Guardar Evidencia</button>
+        <button onclick="cmd('clear_log')">Limpiar Historial</button>
+      </div>
+      <div id="msg" class="msg"></div>
+    </div>
+    <div class="card">
+      <h2>Historial de acciones</h2>
+      <div id="action-log" class="log"></div>
+    </div>
+  </div>
+</div>
+<script>
+const col = (v, th) => v >= th ? "#ef4444" : (v >= th * 0.72 ? "#f59e0b" : "#22c55e");
+async function cmd(c) {
+  const r = await fetch("/api/action?cmd=" + encodeURIComponent(c), { method: "POST" });
+  const d = await r.json();
+  if (d.message) document.getElementById("msg").textContent = d.message;
+}
+async function poll() {
+  try {
+    const d = await (await fetch("/api/status")).json();
+    document.getElementById("gpu-badge").textContent =
+      `${d.device.toUpperCase()} · ${d.fps.toFixed(1)} FPS · ${d.vram_mb} MB VRAM`;
+    const cls = "lvl-" + (d.action_level || "normal");
+    document.getElementById("action-bar").className = "action-bar " + cls;
+    document.getElementById("action-bar").textContent = d.paused ? "PAUSADO" : ("ACCIÓN: " + d.main_action);
+    document.getElementById("big-action").className = "big-action " + cls;
+    document.getElementById("big-action").textContent = d.main_action;
+    const setM = (iv, ib, v, th) => {
+      const p = Math.max(0, Math.min(100, v * 100));
+      document.getElementById(iv).textContent = p.toFixed(1) + "%";
+      const e = document.getElementById(ib);
+      e.style.width = p.toFixed(1) + "%";
+      e.style.background = col(v, th);
+    };
+    setM("v-fused", "b-fused", d.fused_risk, d.alert_thresh);
+    setM("v-vis", "b-vis", d.visual_prob, 0.65);
+    setM("v-pose", "b-pose", d.pose_prob, 0.78);
+    document.getElementById("s-pers").textContent = d.persons;
+    document.getElementById("s-bags").textContent = d.bags;
+    document.getElementById("s-objs").textContent = d.objects;
+    document.getElementById("s-alerts").textContent = d.alerts_count;
+    document.getElementById("action-log").innerHTML = (d.action_log || []).slice(-10).reverse()
+      .map(x => `<div class="log-item ${x.includes("OCULTAMIENTO") ? "alert" : ""}">${x}</div>`).join("");
+  } catch (e) {}
+}
+setInterval(poll, 220);
+poll();
+</script>
+</body>
+</html>

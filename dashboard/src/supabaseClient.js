@@ -304,7 +304,7 @@ export async function getSensorReadingsFromDB(limit = 20) {
 
 export async function insertSensorReading({ sensor_type, numeric_value, rfid_uid, device_id = 1, metadata = {} }) {
   // `sensor_type` debe cumplir con la restricción CHECK de PostgreSQL
-  const validSensorType = ['magnetico', 'proximidad', 'hx711', 'rc522'].includes(sensor_type)
+  const validSensorType = ['magnetico', 'proximidad', 'hx711', 'rc522', 'vision_ia'].includes(sensor_type)
     ? sensor_type
     : 'rc522'
 

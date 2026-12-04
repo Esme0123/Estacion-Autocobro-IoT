@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <title>Ejemplo de integración en tu Web Real</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 24px; background: #f8fafc; color: #0f172a; }
+    .box { max-width: 900px; background: #fff; border: 1px solid #cbd5e1; border-radius: 12px; padding: 18px; }
+    img { width: 100%; border-radius: 8px; background: #000; }
+    .pill { display: inline-block; padding: 6px 12px; border-radius: 999px; font-weight: 700; margin: 10px 0; }
+    .normal { background: #dcfce7; color: #166534; }
+    .warn { background: #fef3c7; color: #92400e; }
+    .alert { background: #fee2e2; color: #991b1b; }
+  </style>
+</head>
+<body>
+  <div class="box">
+    <h2>Panel de tu Web Real (consumiendo la API por CORS)</h2>
+    <!-- Cambia API_BASE a la IP/dominio de la PC donde corre deploy_web -->
+    <img id="cam-stream" src="http://127.0.0.1:8080/video_feed" alt="Stream IA" />
+    <div>
+      <span id="accion" class="pill normal">Conectando...</span>
+      <span id="riesgo" style="margin-left: 12px; font-weight: 600;">Riesgo: 0%</span>
+    </div>
+    <h3>Últimas alertas recibidas desde /api/alerts</h3>
+    <ul id="alertas"></ul>
+  </div>
+
+  <script>
+    const API_BASE = "http://127.0.0.1:8080";
+
+    async function actualizar() {
+      try {
+        const st = await (await fetch(`${API_BASE}/api/status`)).json();
+        const el = document.getElementById("accion");
+        el.textContent = st.main_action;
+        el.className = "pill " + (st.action_level === "alert" ? "alert" : st.action_level === "warn" ? "warn" : "normal");
+        document.getElementById("riesgo").textContent =
+          `Riesgo: ${(st.fused_risk * 100).toFixed(1)}% (Pose tren superior: ${(st.pose_prob * 100).toFixed(1)}%)`;
+
+        const al = await (await fetch(`${API_BASE}/api/alerts`)).json();
+        document.getElementById("alertas").innerHTML = al.alerts.slice(-5).reverse().map(a =>
+          `<li>[${a.timestamp_utc}] <b>${a.alert_type}</b> (${(a.confidence*100).toFixed(0)}%) — <a href="${API_BASE}${a.evidence_url}" target="_blank">Ver evidencia</a></li>`
+        ).join("") || "<li>Sin alertas todavía.</li>";
+      } catch (e) {
+        document.getElementById("accion").textContent = "Servicio de IA desconectado";
+      }
+    }
+    setInterval(actualizar, 500);
+    actualizar();
+  </script>
+</body>
+</html>
