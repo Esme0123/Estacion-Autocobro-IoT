@@ -23,6 +23,7 @@ import torch.nn as nn
 from torchvision import models
 from ultralytics import YOLO
 
+from app.concealment_rules import ConcealmentVerifier, build_clothing_pocket_box
 from app.pose_anomaly import LivePoseAnomalyScorer
 
 
@@ -200,19 +201,7 @@ def _iou(a: tuple[float, float, float, float], b: tuple[float, float, float, flo
 
 
 def _torso_box(kps: np.ndarray, pbox: tuple[float, float, float, float]) -> tuple[float, float, float, float]:
-    pts = [
-        (float(kps[i, 0]), float(kps[i, 1]))
-        for i in (KP_L_SHOULDER, KP_R_SHOULDER, KP_L_HIP, KP_R_HIP)
-        if kps[i, 2] >= 0.25 and (kps[i, 0] > 0 or kps[i, 1] > 0)
-    ]
-    if len(pts) >= 2:
-        xs, ys = [p[0] for p in pts], [p[1] for p in pts]
-        x1, x2, y1, y2 = min(xs), max(xs), min(ys), max(ys)
-        w, h = max(24.0, x2 - x1), max(30.0, y2 - y1)
-        return (x1 - 0.22 * w, y1 + 0.05 * h, x2 + 0.22 * w, y2 + 0.35 * h)
-    px1, py1, px2, py2 = pbox
-    pw, ph = px2 - px1, py2 - py1
-    return (px1 + 0.12 * pw, py1 + 0.28 * ph, px2 - 0.12 * pw, py1 + 0.78 * ph)
+    return build_clothing_pocket_box(kps, pbox)
 
 
 def _draw_skeleton(vis: np.ndarray, kps: np.ndarray) -> None:
@@ -296,7 +285,7 @@ class VisionEngine:
         self.lock = threading.Lock()
         self.latest_jpeg: bytes | None = None
         self.latest_raw: np.ndarray | None = None
-        self.tracked_products: dict[int, TrackedProduct] = {}
+        self.verifier = ConcealmentVerifier(fps=self.fps_src)
         self.centers_hist: dict[int, deque[tuple[float, float]]] = {}
         self.wrists_hist: dict[int, deque[tuple[float, float]]] = {}
         self.alerts: list[dict] = []
@@ -423,6 +412,7 @@ class VisionEngine:
                 self.alerts.clear()
                 self.action_log.clear()
                 self.last_logged_action = ""
+                self.verifier.reset()
                 msg = "Historial limpiado"
             elif cmd == "set_threshold" and value:
                 self.alert_thresh = float(np.clip(float(value), 0.30, 0.95))
@@ -537,71 +527,46 @@ class VisionEngine:
 
                 visual_prob_now = self.visual_scorer.update(frame, frame_idx) if self.visual_scorer is not None else 0.0
 
+                # Verificacion reforzada de guardado en bolsillos, ropa y bolsos (Rutas A, B y C)
                 obj_boost = 0.0
-                for oid, (oname, obox) in products_now.items():
-                    pc = _center(obox)
-                    tp = self.tracked_products.get(oid)
-                    if tp is None:
-                        tp = TrackedProduct(oid, oname, frame_idx, frame_idx, last_box=obox)
-                        self.tracked_products[oid] = tp
-                    else:
-                        tp.last_seen_frame = frame_idx
-                        tp.visible_frames += 1
-                        tp.last_box = obox
-
-                    near_h = False
-                    for pid, pinfo in person_poses.items():
-                        d0 = _diag(pinfo.box)
-                        for wx, wy in pinfo.wrists:
-                            if float(np.hypot(pc[0] - wx, pc[1] - wy)) / d0 <= 0.28:
-                                near_h, tp.last_person_id = True, pid
-                        if not near_h and _in_box(pc, pinfo.box):
-                            near_h, tp.last_person_id = True, pid
-                    if near_h:
-                        tp.manipulated_frames += 1
-
-                    zh = ""
-                    for _, (bname, bbox) in bags.items():
-                        if _in_box(pc, _expand(bbox, 0.25)):
-                            zh = bname
-                            break
-                    if not zh and tp.last_person_id in person_poses:
-                        tb = person_poses[tp.last_person_id].torso_box
-                        if tb is not None and _in_box(pc, tb):
-                            zh = "ropa/bolsillo"
-                    if zh:
-                        tp.near_zone_frames += 1
-                        tp.last_zone_type = zh
-
-                for oid, tp in list(self.tracked_products.items()):
-                    if (
-                        not tp.alerted and (frame_idx - tp.last_seen_frame) == 6
-                        and tp.visible_frames >= 3 and tp.manipulated_frames >= 2
-                        and tp.near_zone_frames >= 1 and len(persons) > 0
-                    ):
-                        tp.alerted = True
-                        obj_boost = 0.35
-                        conf_al = round(min(1.0, 0.50 + 0.30 * visual_prob_now + 0.20 * pose_prob_now), 3)
-                        fname = f"obj_alert_{datetime.now().strftime('%Y%m%d_%H%M%S')}_f{frame_idx}.jpg"
-                        cv2.imwrite(str(self.evidence_dir / fname), frame)
-                        self.alerts.append({
-                            "id": len(self.alerts) + 1,
-                            "alert_type": f"oculto_{tp.class_name}->{tp.last_zone_type}",
-                            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
-                            "confidence": conf_al,
-                            "evidence_url": f"/evidence/{fname}",
-                        })
-                        recent_obj_msg = f"POSIBLE OCULTAMIENTO: {tp.class_name} en {tp.last_zone_type}"
-                        recent_obj_until = frame_idx + int(self.fps_src * 3.0)
+                conc_events = self.verifier.evaluate_frame(
+                    frame_idx=frame_idx,
+                    person_poses=person_poses,
+                    products_now=products_now,
+                    bags=bags,
+                    visual_prob=visual_prob_now,
+                    pose_prob=pose_prob_now,
+                )
+                for ev in conc_events:
+                    obj_boost = max(obj_boost, 0.45)
+                    fname = f"pocket_alert_{datetime.now().strftime('%Y%m%d_%H%M%S')}_f{frame_idx}.jpg"
+                    cv2.imwrite(str(self.evidence_dir / fname), frame)
+                    self.alerts.append({
+                        "id": len(self.alerts) + 1,
+                        "rule": ev.rule,
+                        "alert_type": ev.alert_type,
+                        "zone": ev.zone,
+                        "product": ev.product,
+                        "person_id": ev.person_id,
+                        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                        "confidence": ev.confidence,
+                        "evidence_url": f"/evidence/{fname}",
+                    })
+                    recent_obj_msg = ev.banner_text
+                    recent_obj_until = frame_idx + int(self.fps_src * 3.5)
 
                 if frame_idx > recent_obj_until:
                     recent_obj_msg = ""
 
-                fused_risk = (
-                    float(np.clip((1.0 - self.pose_weight) * visual_prob_now + self.pose_weight * pose_prob_now + obj_boost, 0.0, 1.0))
+                base_fused = (
+                    (1.0 - self.pose_weight) * visual_prob_now + self.pose_weight * pose_prob_now
                     if len(persons) > 0
                     else 0.0
                 )
+                if recent_obj_msg:
+                    fused_risk = float(np.clip(max(base_fused + obj_boost, 0.84), 0.0, 1.0))
+                else:
+                    fused_risk = float(np.clip(base_fused, 0.0, 1.0))
 
                 high_streak = (high_streak + 1) if fused_risk >= self.alert_thresh else 0
                 if high_streak >= 8 and (frame_idx - last_alert_frame) >= 50:
