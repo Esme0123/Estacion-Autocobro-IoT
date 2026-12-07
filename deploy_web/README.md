@@ -11,16 +11,19 @@ Esta carpeta contiene **únicamente lo necesario para producción/integración w
 ```text
 deploy_web/
 ├── app/
-│   ├── server.py          # Servidor HTTP/MJPEG + API REST con CORS
-│   ├── vision_engine.py   # Motor de inferencia (YOLO11n + Pose + PoseLift tren superior + Zenodo)
-│   ├── pose_anomaly.py    # Anomalía postural SOLO tren superior (sin pies ni piernas)
-│   └── static/index.html  # Interfaz lista para abrir o incrustar en <iframe>
+│   ├── server.py               # Servidor HTTP/MJPEG + API REST con CORS
+│   ├── vision_engine.py        # Motor de inferencia (consenso de 4 modelos)
+│   ├── concealment_rules.py    # Reglas multi-modelo para bolsillos, ropa y bolsos
+│   ├── retail_interaction.py   # Clasificador de interacción mano-producto (RetailAction)
+│   ├── pose_anomaly.py         # Anomalía postural SOLO tren superior (PoseLift)
+│   └── static/index.html       # Interfaz lista para abrir o incrustar en <iframe>
 ├── examples/
 │   └── integracion_web_real.html  # Ejemplo mínimo de consumo desde otra web por CORS
 ├── models/
 │   ├── yolo11n.pt
 │   ├── yolo11n-pose.pt
-│   ├── poselift_upper_body/       # Autoencoder entrenado solo con hombros/codos/muñecas/cabeza
+│   ├── retailaction_interaction/  # Clasificador de interacción (0.91 ROC-AUC en test)
+│   ├── poselift_upper_body/       # Autoencoder solo tren superior (sin pies)
 │   └── zenodo_baseline/           # Clasificador visual temporal (1D-CNN)
 ├── requirements.txt
 ├── run_server.bat

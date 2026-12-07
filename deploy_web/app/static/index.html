@@ -44,7 +44,7 @@
 </head>
 <body>
 <header>
-  <h1>OCULTAMIENTO VISION — Modo Tren Superior</h1>
+  <h1>OCULTAMIENTO VISION — Consenso 4 Modelos (Tren Superior)</h1>
   <span id="gpu-badge" class="badge">Conectando...</span>
 </header>
 <div class="layout">
@@ -58,9 +58,10 @@
       <div id="big-action" class="big-action lvl-normal">Iniciando modelos...</div>
     </div>
     <div class="card">
-      <h2>Niveles de riesgo</h2>
+      <h2>Niveles de riesgo (4 modelos en consenso)</h2>
       <div class="meter"><div class="meter-head"><span>Riesgo combinado</span><strong id="v-fused">0%</strong></div><div class="track"><div id="b-fused" class="fill"></div></div></div>
-      <div class="meter"><div class="meter-head"><span>Visual temporal (Zenodo)</span><strong id="v-vis">0%</strong></div><div class="track"><div id="b-vis" class="fill"></div></div></div>
+      <div class="meter"><div class="meter-head"><span>Interacción mano (RetailAction)</span><strong id="v-ret">0%</strong></div><div class="track"><div id="b-ret" class="fill"></div></div></div>
+      <div class="meter"><div class="meter-head"><span>Visual temporal (Zenodo cal.)</span><strong id="v-vis">0%</strong></div><div class="track"><div id="b-vis" class="fill"></div></div></div>
       <div class="meter" style="margin-bottom:0"><div class="meter-head"><span>Pose tren superior (PoseLift)</span><strong id="v-pose">0%</strong></div><div class="track"><div id="b-pose" class="fill"></div></div></div>
     </div>
     <div class="card">
@@ -113,6 +114,7 @@ async function poll() {
       e.style.background = col(v, th);
     };
     setM("v-fused", "b-fused", d.fused_risk, d.alert_thresh);
+    setM("v-ret", "b-ret", d.retail_prob || 0, 0.65);
     setM("v-vis", "b-vis", d.visual_prob, 0.65);
     setM("v-pose", "b-pose", d.pose_prob, 0.78);
     document.getElementById("s-pers").textContent = d.persons;

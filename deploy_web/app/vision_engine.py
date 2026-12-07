@@ -12,6 +12,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import os
 from pathlib import Path
 import threading
 import time
@@ -23,8 +24,9 @@ import torch.nn as nn
 from torchvision import models
 from ultralytics import YOLO
 
-from app.concealment_rules import ConcealmentVerifier, build_clothing_pocket_box
+from app.concealment_rules import ConcealmentVerifier, build_clothing_pocket_box, build_strict_pocket_zone
 from app.pose_anomaly import LivePoseAnomalyScorer
+from app.retail_interaction import LiveRetailInteractionScorer
 
 
 PERSON_CLASS = 0
@@ -123,11 +125,16 @@ class LiveVisualConcealmentScorer:
 
         self.emb_buffer: deque[np.ndarray] = deque(maxlen=self.num_frames)
         self.last_prob = 0.0
+        self.baseline_prob = 0.45
+        self.baseline_updates = 0
+        self.last_spike = 0.0
+        self.last_calibrated = 0.0
 
     @torch.no_grad()
-    def update(self, frame_bgr: np.ndarray, frame_idx: int) -> float:
+    def update(self, frame_bgr: np.ndarray, frame_idx: int) -> tuple[float, float, float]:
+        """Devuelve (raw_prob, visual_spike_sobre_fondo, calibrated_prob)."""
         if frame_idx % self.sample_every_n_frames != 0 and len(self.emb_buffer) > 0:
-            return self.last_prob
+            return self.last_prob, self.last_spike, self.last_calibrated
 
         rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
         resized = cv2.resize(rgb, (224, 224), interpolation=cv2.INTER_AREA)
@@ -137,7 +144,7 @@ class LiveVisualConcealmentScorer:
         emb = self.backbone(torch.from_numpy(x).to(self.device)).cpu().numpy()[0]
         self.emb_buffer.append(emb)
         if len(self.emb_buffer) < max(6, self.num_frames // 2):
-            return self.last_prob
+            return self.last_prob, self.last_spike, self.last_calibrated
 
         seq = np.stack(list(self.emb_buffer), axis=0)
         if len(seq) < self.num_frames:
@@ -146,7 +153,18 @@ class LiveVisualConcealmentScorer:
         seq_norm = ((seq - self.feat_mean) / self.feat_std)[None, ...].astype(np.float32)
         prob = float(torch.sigmoid(self.temporal_model(torch.from_numpy(seq_norm).to(self.device))).item())
         self.last_prob = prob if self.last_prob == 0.0 else (self.ema_alpha * prob + (1.0 - self.ema_alpha) * self.last_prob)
-        return self.last_prob
+
+        # Calibracion adaptativa de fondo: absorbe el sesgo estatico de la camara local
+        if self.baseline_updates < 12:
+            alpha_b = 0.25
+        else:
+            alpha_b = 0.03
+        self.baseline_prob = (1.0 - alpha_b) * self.baseline_prob + alpha_b * self.last_prob
+        self.baseline_updates += 1
+
+        self.last_spike = max(0.0, self.last_prob - self.baseline_prob)
+        self.last_calibrated = float(np.clip(0.32 * self.last_prob + 1.85 * self.last_spike, 0.0, 1.0))
+        return self.last_prob, self.last_spike, self.last_calibrated
 
 
 @dataclass
@@ -172,6 +190,7 @@ class PersonPoseInfo:
     torso_box: tuple[float, float, float, float] | None = None
     keypoints: np.ndarray | None = None
     pose_prob: float = 0.0
+    retail_prob: float = 0.0
     action_text: str = "Quieto / observando"
     action_level: str = "normal"
 
@@ -226,7 +245,7 @@ class VisionEngine:
     def __init__(
         self,
         base_dir: Path,
-        source: str = "0",
+        source: str = "auto",
         device: str = "auto",
         conf: float = 0.25,
         alert_thresh: float = 0.72,
@@ -239,45 +258,24 @@ class VisionEngine:
         self.evidence_dir = self.base_dir / "runtime_data" / "evidence"
         self.evidence_dir.mkdir(parents=True, exist_ok=True)
 
-        self.source = str(source)
+        self.requested_source = str(source).strip() if source is not None else "auto"
+        self.source = self.requested_source or "auto"
         self.device = ("cuda:0" if torch.cuda.is_available() else "cpu") if device == "auto" else device
         self.is_cuda = self.device.startswith("cuda")
         self.conf = conf
         self.alert_thresh = alert_thresh
         self.pose_weight = float(np.clip(pose_weight, 0.0, 0.5))
+        self.pose_sensitivity = pose_sensitivity
+        self.mirror_requested = mirror
 
-        print(f"[VisionEngine] Cargando modelos desde {self.models_dir} en {self.device}...", flush=True)
-        self.det_model = YOLO(str(self.models_dir / "yolo11n.pt"))
-        self.pose_model = YOLO(str(self.models_dir / "yolo11n-pose.pt"))
-
-        pose_dir = self.models_dir / "poselift_upper_body"
-        self.pose_scorer = (
-            LivePoseAnomalyScorer(pose_dir, device=self.device, sensitivity=pose_sensitivity)
-            if (pose_dir / "autoencoder.pt").exists()
-            else None
-        )
-        zenodo_ckpt = self.models_dir / "zenodo_baseline" / "best_temporal_model.pt"
-        self.visual_scorer = (
-            LiveVisualConcealmentScorer(zenodo_ckpt, device=self.device, sample_every_n_frames=4)
-            if zenodo_ckpt.exists()
-            else None
-        )
-
-        self.is_camera = self.source.isdigit()
-        if self.is_camera:
-            idx = int(self.source)
-            self.cap = cv2.VideoCapture(idx, cv2.CAP_DSHOW)
-            if not self.cap.isOpened():
-                self.cap = cv2.VideoCapture(idx)
-        else:
-            self.cap = cv2.VideoCapture(self.source)
-        if not self.cap.isOpened():
-            raise RuntimeError(f"No se pudo abrir la fuente de video/camara: {self.source}")
-
-        self.fps_src = float(self.cap.get(cv2.CAP_PROP_FPS) or 25.0)
-        if self.fps_src <= 1.0:
-            self.fps_src = 25.0
-
+        self.det_model = None
+        self.pose_model = None
+        self.pose_scorer = None
+        self.visual_scorer = None
+        self.retail_scorer = None
+        self.cap: cv2.VideoCapture | None = None
+        self.is_camera = self.source.lower() == "auto" or self.source.isdigit()
+        self.fps_src = 25.0
         self.mirror = self.is_camera and mirror
         self.paused = False
         self.running = True
@@ -294,21 +292,25 @@ class VisionEngine:
 
         self.status: dict = {
             "ok": True,
+            "ready": False,
+            "camera_connected": False,
             "source": self.source,
             "device": self.device,
             "pose_mode": "upper_body_only",
             "models": {
-                "yolo_det": True,
-                "yolo_pose": True,
-                "poselift_upper_body": self.pose_scorer is not None,
-                "zenodo_temporal": self.visual_scorer is not None,
+                "yolo_det": False,
+                "yolo_pose": False,
+                "poselift_upper_body": False,
+                "zenodo_temporal": False,
+                "retailaction_interaction": False,
             },
             "fps": 0.0,
             "vram_mb": 0.0,
-            "main_action": "Iniciando...",
+            "main_action": "Iniciando modelos IA...",
             "action_level": "normal",
             "visual_prob": 0.0,
             "pose_prob": 0.0,
+            "retail_prob": 0.0,
             "fused_risk": 0.0,
             "alert_thresh": self.alert_thresh,
             "persons": 0,
@@ -318,8 +320,111 @@ class VisionEngine:
             "action_log": [],
             "paused": False,
             "mirror": self.mirror,
-            "status_message": "",
+            "status_message": "Cargando modelos y buscando camara conectada...",
         }
+
+    def _try_open_camera_index(self, idx: int) -> cv2.VideoCapture | None:
+        backends = [cv2.CAP_DSHOW, cv2.CAP_ANY] if os.name == "nt" else [cv2.CAP_ANY]
+        for backend in backends:
+            cap = cv2.VideoCapture(idx, backend) if backend != cv2.CAP_ANY else cv2.VideoCapture(idx)
+            if not cap.isOpened():
+                cap.release()
+                continue
+            ok, frame = cap.read()
+            if ok and frame is not None and frame.size > 0:
+                return cap
+            cap.release()
+        return None
+
+    def _open_video_source(self) -> bool:
+        if self.cap is not None:
+            try:
+                self.cap.release()
+            except Exception:
+                pass
+            self.cap = None
+
+        req = self.requested_source.strip()
+        if not req or req.lower() == "auto" or req.isdigit():
+            self.is_camera = True
+            candidates = list(range(6))
+            if req.isdigit():
+                preferred = int(req)
+                candidates = [preferred] + [i for i in range(6) if i != preferred]
+
+            for idx in candidates:
+                cap = self._try_open_camera_index(idx)
+                if cap is not None:
+                    self.cap = cap
+                    self.source = str(idx)
+                    self.mirror = self.mirror_requested
+                    w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+                    h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+                    print(f"[VisionEngine] Camara conectada automaticamente en indice {idx} ({w}x{h})", flush=True)
+                    break
+        else:
+            self.is_camera = False
+            cap = cv2.VideoCapture(req)
+            if cap.isOpened():
+                self.cap = cap
+                self.source = req
+                self.mirror = False
+            else:
+                cap.release()
+
+        if self.cap is None or not self.cap.isOpened():
+            with self.lock:
+                self.status["camera_connected"] = False
+                self.status["main_action"] = "Buscando camara conectada..."
+                self.status["status_message"] = f"Sin camara detectada (fuente: {self.requested_source})"
+            return False
+
+        self.fps_src = float(self.cap.get(cv2.CAP_PROP_FPS) or 25.0)
+        if self.fps_src <= 1.0:
+            self.fps_src = 25.0
+        self.verifier = ConcealmentVerifier(fps=self.fps_src)
+
+        with self.lock:
+            self.status["camera_connected"] = True
+            self.status["source"] = self.source
+            self.status["mirror"] = self.mirror
+            self.status["status_message"] = f"Camara conectada (indice {self.source})" if self.is_camera else f"Fuente conectada ({self.source})"
+        return True
+
+    def _load_models(self) -> None:
+        print(f"[VisionEngine] Cargando modelos desde {self.models_dir} en {self.device}...", flush=True)
+        self.det_model = YOLO(str(self.models_dir / "yolo11n.pt"))
+        self.pose_model = YOLO(str(self.models_dir / "yolo11n-pose.pt"))
+
+        pose_dir = self.models_dir / "poselift_upper_body"
+        self.pose_scorer = (
+            LivePoseAnomalyScorer(pose_dir, device=self.device, sensitivity=self.pose_sensitivity)
+            if (pose_dir / "autoencoder.pt").exists()
+            else None
+        )
+        zenodo_ckpt = self.models_dir / "zenodo_baseline" / "best_temporal_model.pt"
+        self.visual_scorer = (
+            LiveVisualConcealmentScorer(zenodo_ckpt, device=self.device, sample_every_n_frames=4)
+            if zenodo_ckpt.exists()
+            else None
+        )
+        retail_ckpt = self.models_dir / "retailaction_interaction" / "model.pt"
+        self.retail_scorer = (
+            LiveRetailInteractionScorer(retail_ckpt, device=self.device)
+            if retail_ckpt.exists()
+            else None
+        )
+
+        with self.lock:
+            self.status["models"] = {
+                "yolo_det": True,
+                "yolo_pose": True,
+                "poselift_upper_body": self.pose_scorer is not None,
+                "zenodo_temporal": self.visual_scorer is not None,
+                "retailaction_interaction": self.retail_scorer is not None,
+            }
+            self.status["ready"] = True
+            self.status["main_action"] = "Conectando camara..."
 
     def _classify_action(
         self,
@@ -360,40 +465,33 @@ class VisionEngine:
             return f"Llevando {held_name} hacia ropa/bolsillo", "warn"
         if held_name:
             return f"Sosteniendo / manipulando {held_name}", "info"
+        if near_bag and pinfo.retail_prob >= 0.55:
+            return f"Interactuando cerca de {near_bag}", "warn"
         if near_bag:
-            return f"Mano cerca de {near_bag}", "warn"
+            return f"Mano cerca de {near_bag}", "info"
 
         if kps is not None:
             sh_pts = [kps[i] for i in (KP_L_SHOULDER, KP_R_SHOULDER) if kps[i, 2] >= 0.25]
             w_pts = [kps[i] for i in (KP_L_WRIST, KP_R_WRIST) if kps[i, 2] >= 0.25]
             if sh_pts:
                 sh_y = float(np.mean([p[1] for p in sh_pts]))
-                sh_x = float(np.mean([p[0] for p in sh_pts]))
                 sh_w = (
                     float(np.hypot(sh_pts[0][0] - sh_pts[1][0], sh_pts[0][1] - sh_pts[1][1]))
                     if len(sh_pts) == 2
                     else max(20.0, (pinfo.box[2] - pinfo.box[0]) * 0.45)
                 )
-                if w_pts:
-                    if any(wp[1] < sh_y - 0.12 * pdiag for wp in w_pts):
-                        return "Levantando mano / alcanzando algo arriba", "info"
-                    if any(abs(wp[0] - sh_x) > max(1.15 * sh_w, 0.28 * pdiag) for wp in w_pts):
-                        return "Extendiendo brazo / tomando algo", "info"
+                if w_pts and any(wp[1] < sh_y - 0.14 * pdiag for wp in w_pts):
+                    return "Levantando mano", "normal"
                 if kps[KP_NOSE, 2] >= 0.25 and (kps[KP_NOSE, 1] - sh_y) / max(15.0, sh_w) > -0.10:
                     return "Agachandose / inclinandose", "info"
 
-            if pinfo.torso_box is not None and pinfo.wrists:
-                tx1, ty1, tx2, ty2 = pinfo.torso_box
-                pocket_zone = (tx1, ty1 + 0.15 * (ty2 - ty1), tx2, ty2)
-                if any(_in_box(w, pocket_zone) for w in pinfo.wrists):
-                    if wrist_speed > 0.08 or fused_risk >= self.alert_thresh * 0.85:
-                        return "Mano guardando algo en ropa/bolsillo", "warn"
-                    return "Mano cerca del torso / bolsillo", "info"
-
+        # Solo reporta interaccion activa si el modelo de RetailAction lo confirma
+        if pinfo.retail_prob >= 0.65:
+            return "Interactuando / tomando algo", "info"
         if fused_risk >= self.alert_thresh:
-            return "POSIBLE OCULTAMIENTO (patron anomalo)", "alert"
-        if wrist_speed > 0.13:
-            return "Movimiento rapido de manos", "info"
+            return "POSIBLE OCULTAMIENTO (consenso multi-modelo)", "alert"
+        if wrist_speed > 0.14:
+            return "Moviendo manos (normal)", "normal"
         if body_speed > 0.09:
             return "Caminando / desplazandose", "normal"
         return "Quieto / observando", "normal"
@@ -432,6 +530,7 @@ class VisionEngine:
             return msg
 
     def run_loop(self) -> None:
+        self._load_models()
         if self.is_cuda:
             torch.cuda.reset_peak_memory_stats()
 
@@ -442,21 +541,36 @@ class VisionEngine:
         last_alert_frame = -999999
         recent_obj_msg = ""
         recent_obj_until = -1
+        read_failures = 0
 
         print(f"[VisionEngine] Activo en {self.device} (solo tren superior, peso pose={self.pose_weight})", flush=True)
         try:
             while self.running:
+                if self.cap is None or not self.cap.isOpened():
+                    if not self._open_video_source():
+                        time.sleep(2.0)
+                        continue
+                    read_failures = 0
+
                 if self.paused:
                     time.sleep(0.05)
                     continue
 
                 ret, frame = self.cap.read()
-                if not ret:
+                if not ret or frame is None:
                     if not self.is_camera:
                         self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
                         continue
-                    time.sleep(0.05)
+                    read_failures += 1
+                    if read_failures >= 30:
+                        print("[VisionEngine] Camara desconectada, buscando camara nuevamente...", flush=True)
+                        self._open_video_source()
+                        read_failures = 0
+                        time.sleep(1.0)
+                    else:
+                        time.sleep(0.05)
                     continue
+                read_failures = 0
 
                 if self.mirror:
                     frame = cv2.flip(frame, 1)
@@ -518,24 +632,36 @@ class VisionEngine:
                     person_poses[pid] = info
 
                 pose_prob_now = 0.0
-                if self.pose_scorer is not None:
-                    for pid, pinfo in person_poses.items():
-                        if pinfo.keypoints is not None:
+                retail_prob_now = 0.0
+                retail_probs_map: dict[int, float] = {}
+                for pid, pinfo in person_poses.items():
+                    if pinfo.keypoints is not None:
+                        if self.pose_scorer is not None:
                             _, pp = self.pose_scorer.update(pid, frame_idx, pinfo.box, pinfo.keypoints)
                             pinfo.pose_prob = pp
                             pose_prob_now = max(pose_prob_now, pp)
+                        if self.retail_scorer is not None:
+                            rp = self.retail_scorer.update(pid, pinfo.keypoints)
+                            pinfo.retail_prob = rp
+                            retail_probs_map[pid] = rp
+                            retail_prob_now = max(retail_prob_now, rp)
 
-                visual_prob_now = self.visual_scorer.update(frame, frame_idx) if self.visual_scorer is not None else 0.0
+                if self.visual_scorer is not None:
+                    visual_raw_now, visual_spike_now, visual_cal_now = self.visual_scorer.update(frame, frame_idx)
+                else:
+                    visual_raw_now, visual_spike_now, visual_cal_now = 0.0, 0.0, 0.0
 
-                # Verificacion reforzada de guardado en bolsillos, ropa y bolsos (Rutas A, B y C)
+                # Verificacion multi-modelo (YOLO + RetailAction + Zenodo + PoseLift)
                 obj_boost = 0.0
                 conc_events = self.verifier.evaluate_frame(
                     frame_idx=frame_idx,
                     person_poses=person_poses,
                     products_now=products_now,
                     bags=bags,
-                    visual_prob=visual_prob_now,
+                    visual_prob=visual_raw_now,
+                    visual_spike=visual_spike_now,
                     pose_prob=pose_prob_now,
+                    retail_probs=retail_probs_map,
                 )
                 for ev in conc_events:
                     obj_boost = max(obj_boost, 0.45)
@@ -548,6 +674,7 @@ class VisionEngine:
                         "zone": ev.zone,
                         "product": ev.product,
                         "person_id": ev.person_id,
+                        "models_agreed": ev.models_agreed,
                         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
                         "confidence": ev.confidence,
                         "evidence_url": f"/evidence/{fname}",
@@ -558,13 +685,17 @@ class VisionEngine:
                 if frame_idx > recent_obj_until:
                     recent_obj_msg = ""
 
-                base_fused = (
-                    (1.0 - self.pose_weight) * visual_prob_now + self.pose_weight * pose_prob_now
-                    if len(persons) > 0
-                    else 0.0
-                )
+                # Fusion real de los 4 modelos (calibrada para evitar falsos en reposo)
+                if len(persons) > 0:
+                    w_pose = self.pose_weight
+                    w_retail = 0.25 if self.retail_scorer is not None else 0.0
+                    w_vis = max(0.35, 1.0 - w_pose - w_retail)
+                    base_fused = w_vis * visual_cal_now + w_retail * retail_prob_now + w_pose * pose_prob_now
+                else:
+                    base_fused = 0.0
+
                 if recent_obj_msg:
-                    fused_risk = float(np.clip(max(base_fused + obj_boost, 0.84), 0.0, 1.0))
+                    fused_risk = float(np.clip(max(base_fused + obj_boost, 0.85), 0.0, 1.0))
                 else:
                     fused_risk = float(np.clip(base_fused, 0.0, 1.0))
 
@@ -652,8 +783,10 @@ class VisionEngine:
                         "vram_mb": vram_mb,
                         "main_action": main_action,
                         "action_level": main_level,
-                        "visual_prob": round(visual_prob_now, 4),
+                        "visual_prob": round(visual_cal_now, 4),
+                        "visual_raw_prob": round(visual_raw_now, 4),
                         "pose_prob": round(pose_prob_now, 4),
+                        "retail_prob": round(retail_prob_now, 4),
                         "fused_risk": round(fused_risk, 4),
                         "persons": len(persons),
                         "bags": len(bags),
@@ -665,4 +798,5 @@ class VisionEngine:
 
                 frame_idx += 1
         finally:
-            self.cap.release()
+            if self.cap is not None:
+                self.cap.release()

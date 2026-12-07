@@ -77,6 +77,9 @@ def make_handler(engine: VisionEngine, cors_origin: str):
                     st = dict(engine.status)
                 self._send_json({
                     "ok": True,
+                    "ready": st.get("ready", False),
+                    "camera_connected": st.get("camera_connected", False),
+                    "source": st.get("source"),
                     "device": st["device"],
                     "fps": st["fps"],
                     "pose_mode": st["pose_mode"],
@@ -154,7 +157,7 @@ def make_handler(engine: VisionEngine, cors_origin: str):
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Servidor web de Ocultamiento Vision (API + MJPEG + CORS)")
-    p.add_argument("--source", default=os.getenv("VISION_SOURCE", "0"), help="Indice de camara UVC (0), ruta de video o URL RTSP.")
+    p.add_argument("--source", default=os.getenv("VISION_SOURCE", "auto"), help="Indice de camara UVC ('auto' para autodeteccion, '0', etc.), ruta de video o URL RTSP.")
     p.add_argument("--host", default=os.getenv("VISION_HOST", "0.0.0.0"))
     p.add_argument("--port", type=int, default=int(os.getenv("VISION_PORT", "8080")))
     p.add_argument("--cors-origin", default=os.getenv("VISION_CORS_ORIGIN", "*"))

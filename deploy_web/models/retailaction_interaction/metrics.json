@@ -1,0 +1,24 @@
+{
+  "window_len": 12,
+  "feature_dim": 16,
+  "train_windows": 6892,
+  "val_windows": 2182,
+  "test_windows": 2477,
+  "train_sec": 11.6,
+  "val_roc_auc": 0.884,
+  "val_pr_auc": 0.8966,
+  "threshold": 0.2512,
+  "test_roc_auc": 0.9091,
+  "test_pr_auc": 0.9109,
+  "test_f1": 0.8254,
+  "test_confusion_matrix": [
+    [
+      997,
+      280
+    ],
+    [
+      160,
+      1040
+    ]
+  ]
+}

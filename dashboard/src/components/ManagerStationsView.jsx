@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
   AlertTriangle,
+  Camera,
   Cpu,
   DoorClosed,
   Eye,
@@ -11,12 +12,13 @@ import {
   Radio,
   RefreshCw,
   Scale,
+  Settings,
   ShieldCheck,
   Unlock,
   Wifi,
   WifiOff
 } from 'lucide-react'
-import { supabase, getSensorReadingsFromDB } from '../supabaseClient'
+import { supabase, getSensorReadingsFromDB, insertSensorReading } from '../supabaseClient'
 import { formatExactDateTimeLaPaz, getRelativeTime } from '../utils/sensorAnalytics'
 import SplitFlapText from './SplitFlapText'
 import GlassIcon from './GlassIcon'
@@ -24,6 +26,451 @@ import TiltGlare from './TiltGlare'
 import './ManagerStationsView.css'
 
 const STATION_ID = 'CAJA_IOT_01'
+const DEFAULT_VISION_API_URL =
+  (import.meta.env.VITE_VISION_API_URL || 'http://127.0.0.1:8080').replace(/\/+$/, '')
+const LEGACY_VISION_URL_STORAGE_KEY = 'vision_api_url'
+const VISION_ALERT_THRESHOLD = 0.72
+
+const STATION_DEFAULT_VISION_URLS = {
+  CAJA_IOT_01: DEFAULT_VISION_API_URL,
+  CAJA_IOT_02: (import.meta.env.VITE_VISION_API_URL_CAJA_02 || '').replace(/\/+$/, ''),
+  CAJA_IOT_03: (import.meta.env.VITE_VISION_API_URL_CAJA_03 || '').replace(/\/+$/, '')
+}
+
+const DEVICE_NUM_TO_STATION = {
+  1: 'CAJA_IOT_01',
+  2: 'CAJA_IOT_02',
+  3: 'CAJA_IOT_03'
+}
+
+function playVisionBeep(freq = 260, type = 'sawtooth', duration = 0.2) {
+  try {
+    const AudioContext = window.AudioContext || window.webkitAudioContext
+    if (!AudioContext) return
+    const ctx = new AudioContext()
+    const osc = ctx.createOscillator()
+    const gain = ctx.createGain()
+    osc.type = type
+    osc.frequency.setValueAtTime(freq, ctx.currentTime)
+    gain.gain.setValueAtTime(0.12, ctx.currentTime)
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + duration)
+    osc.connect(gain)
+    gain.connect(ctx.destination)
+    osc.start()
+    osc.stop(ctx.currentTime + duration)
+  } catch {}
+}
+
+function getStationStorageKey(stationId) {
+  return `vision_api_url_${stationId}`
+}
+
+function resolveInitialVisionUrl(stationId) {
+  const fallback = STATION_DEFAULT_VISION_URLS[stationId] || ''
+  try {
+    const saved = localStorage.getItem(getStationStorageKey(stationId))
+    if (saved !== null) return saved.trim().replace(/\/+$/, '')
+    if (stationId === STATION_ID) {
+      const legacy = localStorage.getItem(LEGACY_VISION_URL_STORAGE_KEY)
+      if (legacy) return legacy.trim().replace(/\/+$/, '')
+    }
+  } catch {}
+  return fallback
+}
+
+function resolveStationIdFromReading(reading) {
+  const metaStation = reading?.metadata?.station_id
+  if (typeof metaStation === 'string' && metaStation.trim()) return metaStation.trim()
+  const devNum = Number(reading?.device_id)
+  if (DEVICE_NUM_TO_STATION[devNum]) return DEVICE_NUM_TO_STATION[devNum]
+  return STATION_ID
+}
+
+function VisionRiskBar({ label, value, tone = 'coral' }) {
+  const pct = Math.round(Math.min(1, Math.max(0, value)) * 100)
+  return (
+    <div className={`vision-risk-bar tone-${tone}`}>
+      <div className="vision-risk-head">
+        <span>{label}</span>
+        <strong>{pct}%</strong>
+      </div>
+      <div
+        className="vision-risk-track"
+        role="progressbar"
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={pct}
+        aria-label={label}
+      >
+        <div className="vision-risk-fill" style={{ width: `${pct}%` }} />
+      </div>
+    </div>
+  )
+}
+
+function StationVisionPanel({
+  station,
+  unlockSignal,
+  onVisionSensorChange,
+  onVisionAlert,
+  onToast
+}) {
+  const defaultUrl = STATION_DEFAULT_VISION_URLS[station.id] || ''
+  const [visionApiUrl, setVisionApiUrl] = useState(() => resolveInitialVisionUrl(station.id))
+  const [visionUrlInput, setVisionUrlInput] = useState(() => resolveInitialVisionUrl(station.id))
+  const [showVisionConfig, setShowVisionConfig] = useState(false)
+  const [visionStatus, setVisionStatus] = useState(null)
+  const [visionAlerts, setVisionAlerts] = useState([])
+  const [latestAlert, setLatestAlert] = useState(null)
+  const [visionOnline, setVisionOnline] = useState(false)
+  const [showFeed, setShowFeed] = useState(() => Boolean(resolveInitialVisionUrl(station.id)))
+  const [videoError, setVideoError] = useState(false)
+  const [feedNonce, setFeedNonce] = useState(0)
+  const [visionAlertDismissed, setVisionAlertDismissed] = useState(false)
+
+  const lastVisionAlertRef = useRef(false)
+  const prevCameraReadyRef = useRef(false)
+
+  const hasUrl = Boolean(visionApiUrl)
+  const isModelReady = visionStatus?.ready !== false
+  const isCameraConnected = visionStatus?.camera_connected !== false
+  const isStreamReady = visionOnline && isModelReady && isCameraConnected
+  const fusedRisk = visionStatus?.fused_risk ?? 0
+  const poseProb = visionStatus?.pose_prob ?? 0
+  const visionFps = Number(visionStatus?.fps ?? 0)
+  const visionAction = visionStatus?.main_action || (hasUrl ? 'EN ESPERA' : 'SIN CAMARA')
+  const isVisionAlert =
+    visionStatus?.action_level === 'alert' || fusedRisk >= VISION_ALERT_THRESHOLD
+  const visionRiskPct = Math.round(Math.min(1, Math.max(0, fusedRisk)) * 100)
+
+  // Polling silencioso del microservicio de Visión IA de esta caja
+  useEffect(() => {
+    if (!visionApiUrl) {
+      setVisionOnline(false)
+      setVisionStatus(null)
+      lastVisionAlertRef.current = false
+      prevCameraReadyRef.current = false
+      return undefined
+    }
+
+    let cancelled = false
+    let timer = null
+
+    async function pollVisionStatus() {
+      try {
+        const res = await fetch(`${visionApiUrl}/api/status`, { cache: 'no-store' })
+        if (!res.ok) throw new Error('vision-status')
+        const data = await res.json()
+        if (cancelled) return
+        setVisionStatus(data)
+        setVisionOnline(true)
+      } catch {
+        if (cancelled) return
+        setVisionOnline(false)
+        setVisionStatus(null)
+        lastVisionAlertRef.current = false
+      } finally {
+        if (!cancelled) timer = setTimeout(pollVisionStatus, 450)
+      }
+    }
+
+    pollVisionStatus()
+
+    return () => {
+      cancelled = true
+      if (timer) clearTimeout(timer)
+    }
+  }, [visionApiUrl])
+
+  // Sincronizar el chip de sensor vision_ia de la estación
+  useEffect(() => {
+    const nextState = isStreamReady ? 'activo' : 'espera'
+    onVisionSensorChange(station.id, nextState)
+  }, [station.id, isStreamReady, onVisionSensorChange])
+
+  // Auto-conectar el stream MJPEG apenas la cámara IA esté lista
+  useEffect(() => {
+    if (isStreamReady && !prevCameraReadyRef.current) {
+      setVideoError(false)
+      setFeedNonce((n) => n + 1)
+    }
+    prevCameraReadyRef.current = isStreamReady
+  }, [isStreamReady])
+
+  // Reintento automático si el stream falló mientras el servicio terminaba de iniciar
+  useEffect(() => {
+    if (!showFeed || !videoError || !isStreamReady) return undefined
+    const retry = setTimeout(() => {
+      setVideoError(false)
+      setFeedNonce((n) => n + 1)
+    }, 1500)
+    return () => clearTimeout(retry)
+  }, [showFeed, videoError, isStreamReady])
+
+  // Al dispararse una nueva alerta: evidencia + beep + registro en Supabase + alerta en la tarjeta
+  useEffect(() => {
+    if (!visionStatus || !visionApiUrl) return
+
+    if (visionStatus.action_level !== 'alert') {
+      lastVisionAlertRef.current = false
+      return
+    }
+
+    if (lastVisionAlertRef.current) return
+    lastVisionAlertRef.current = true
+    playVisionBeep(260, 'sawtooth', 0.2)
+    onVisionAlert(station.id, visionStatus)
+
+    let cancelled = false
+    ;(async () => {
+      let evidenceUrl = null
+      try {
+        const res = await fetch(`${visionApiUrl}/api/alerts`, { cache: 'no-store' })
+        if (res.ok) {
+          const data = await res.json()
+          const items = Array.isArray(data?.alerts) ? data.alerts : []
+          if (!cancelled) {
+            setVisionAlerts(items)
+            setLatestAlert(items[0] || null)
+          }
+          evidenceUrl = items[0]?.evidence_url || null
+        }
+      } catch {}
+
+      if (cancelled) return
+
+      await insertSensorReading({
+        sensor_type: 'vision_ia',
+        numeric_value: Math.round((visionStatus.fused_risk || 0) * 100),
+        device_id: station.deviceNum || 1,
+        metadata: {
+          station_id: station.id,
+          origen: 'yolo11_poselift',
+          accion: visionStatus.main_action,
+          pose_prob: visionStatus.pose_prob,
+          evidence_url: evidenceUrl
+        }
+      })
+    })()
+
+    return () => {
+      cancelled = true
+    }
+  }, [visionStatus?.action_level, visionApiUrl, station.id, station.deviceNum, onVisionAlert])
+
+  // Si la alerta baja, se rearma la vigilancia para una próxima detección
+  useEffect(() => {
+    if (!isVisionAlert) setVisionAlertDismissed(false)
+  }, [isVisionAlert])
+
+  // Si el gerente desbloquea la caja desde la botonera, descartar el banner visual
+  useEffect(() => {
+    if (unlockSignal > 0 && isVisionAlert) {
+      setVisionAlertDismissed(true)
+    }
+  }, [unlockSignal, isVisionAlert])
+
+  function saveVisionUrl(event) {
+    event.preventDefault()
+    const cleaned = visionUrlInput.trim().replace(/\/+$/, '')
+    setVisionApiUrl(cleaned)
+    setVisionUrlInput(cleaned)
+    setShowVisionConfig(false)
+    setVideoError(false)
+    setVisionStatus(null)
+    setVisionOnline(false)
+    setShowFeed(Boolean(cleaned))
+    setFeedNonce((n) => n + 1)
+    lastVisionAlertRef.current = false
+    prevCameraReadyRef.current = false
+    try {
+      localStorage.setItem(getStationStorageKey(station.id), cleaned)
+    } catch {}
+    onToast(
+      cleaned
+        ? `✓ ${station.id}: URL de Cámara IA actualizada`
+        : `${station.id}: Cámara IA desasignada`
+    )
+  }
+
+  function resetVisionUrl() {
+    setVisionUrlInput(defaultUrl)
+    setVisionApiUrl(defaultUrl)
+    setShowVisionConfig(false)
+    setVideoError(false)
+    setVisionStatus(null)
+    setVisionOnline(false)
+    setShowFeed(Boolean(defaultUrl))
+    setFeedNonce((n) => n + 1)
+    lastVisionAlertRef.current = false
+    prevCameraReadyRef.current = false
+    try {
+      localStorage.removeItem(getStationStorageKey(station.id))
+      if (station.id === STATION_ID) {
+        localStorage.removeItem(LEGACY_VISION_URL_STORAGE_KEY)
+      }
+    } catch {}
+    onToast(`↺ ${station.id}: URL de Cámara IA restaurada`)
+  }
+
+  function toggleVisionFeed() {
+    setShowFeed((prev) => {
+      if (!prev) {
+        setVideoError(false)
+        setFeedNonce((n) => n + 1)
+      }
+      return !prev
+    })
+  }
+
+  const statusPillLabel = !hasUrl
+    ? '○ Sin cámara asignada'
+    : !visionOnline
+      ? '○ Conectando servicio IA...'
+      : !isModelReady
+        ? '● Cargando modelos IA...'
+        : !isCameraConnected
+          ? '○ Buscando cámara conectada...'
+          : `● IA Activa (${visionFps.toFixed(1)} FPS)`
+
+  return (
+    <div className="station-vision-card">
+      <div className="vision-card-head">
+        <div className="vision-title-group">
+          <GlassIcon icon={Eye} color={isVisionAlert ? 'coral' : 'mint'} size="sm" label={`Visión IA ${station.id}`} />
+          <div className="vision-title-copy">
+            <h3 className="vision-panel-title">Visión Artificial · Anti-Ocultamiento</h3>
+            <span className={`vision-status-pill ${isStreamReady ? 'online' : 'offline'}`}>
+              {statusPillLabel}
+            </span>
+          </div>
+        </div>
+
+        <div className="vision-head-actions">
+          <button
+            type="button"
+            className="vision-icon-btn"
+            onClick={() => {
+              setShowVisionConfig((prev) => !prev)
+              setVisionUrlInput(visionApiUrl)
+            }}
+            title={`Configurar URL de cámara IA para ${station.id}`}
+          >
+            <Settings size={13} />
+            <span>URL</span>
+          </button>
+          <button
+            type="button"
+            className="vision-icon-btn"
+            onClick={toggleVisionFeed}
+            disabled={!hasUrl}
+            title={hasUrl ? 'Mostrar u ocultar cámara en vivo' : 'Configure una URL de cámara para esta caja'}
+          >
+            <Camera size={13} />
+            <span>{showFeed ? 'Ocultar' : 'Ver Cámara'}</span>
+          </button>
+        </div>
+      </div>
+
+      {showVisionConfig && (
+        <form className="vision-url-config" onSubmit={saveVisionUrl}>
+          <input
+            type="url"
+            value={visionUrlInput}
+            onChange={(e) => setVisionUrlInput(e.target.value)}
+            placeholder="http://127.0.0.1:8080"
+            spellCheck={false}
+          />
+          <button type="submit" className="vision-url-save">Guardar</button>
+          <button type="button" className="vision-url-reset" onClick={resetVisionUrl}>
+            Restaurar
+          </button>
+        </form>
+      )}
+
+      {isVisionAlert && (
+        <div className={`vision-alert-banner ${visionAlertDismissed ? 'dismissed' : ''}`}>
+          <AlertTriangle size={18} className="vision-alert-icon" />
+          <div className="vision-alert-copy">
+            <strong>⚠️ ALERTA IA ({station.id}): Posible ocultamiento detectado</strong>
+            <span>
+              Riesgo {visionRiskPct}% · {visionAction}
+              {visionAlerts.length > 0 ? ` · ${visionAlerts.length} alerta(s)` : ''}
+              {latestAlert?.evidence_url ? ' · Evidencia guardada' : ''}
+            </span>
+          </div>
+          <button
+            type="button"
+            className="vision-alert-dismiss"
+            onClick={() => {
+              setVisionAlertDismissed(true)
+              onToast(`✓ ${station.id}: Alerta de visión verificada`)
+            }}
+          >
+            Verificar / Descartar
+          </button>
+        </div>
+      )}
+
+      {showFeed && hasUrl && (
+        <div className="vision-feed-frame">
+          {!isStreamReady || videoError ? (
+            <div className="vision-feed-placeholder">
+              <Camera size={26} />
+              <p>
+                {!visionOnline
+                  ? 'Iniciando servicio de cámara IA...'
+                  : !isModelReady
+                    ? 'Cargando modelos YOLO11 + Pose...'
+                    : !isCameraConnected
+                      ? 'Buscando cámara conectada...'
+                      : 'Reconectando transmisión en vivo...'}
+              </p>
+              <span>
+                {visionOnline
+                  ? `Conectado a ${visionApiUrl}`
+                  : `Esperando microservicio en ${visionApiUrl}`}
+              </span>
+            </div>
+          ) : (
+            <img
+              key={`${visionApiUrl}-${feedNonce}`}
+              src={`${visionApiUrl}/video_feed?t=${feedNonce}`}
+              alt={`Cámara Visión Artificial ${station.id}`}
+              onError={() => setVideoError(true)}
+            />
+          )}
+        </div>
+      )}
+
+      <div className="vision-telemetry">
+        <div className="vision-action-row">
+          <span className="vision-action-label">Acción detectada</span>
+          <SplitFlapText
+            text={visionAction}
+            size="sm"
+            variant={isVisionAlert ? 'coral' : 'mint'}
+            className="vision-action-flap"
+            ariaLabel={`Acción detectada por IA en ${station.id}: ${visionAction}`}
+          />
+        </div>
+
+        <div className="vision-risk-bars">
+          <VisionRiskBar label="Riesgo Combinado" value={fusedRisk} tone="coral" />
+          <VisionRiskBar label="Anomalía Tren Superior" value={poseProb} tone="peach" />
+        </div>
+      </div>
+
+      <p className="vision-footnote">
+        {!hasUrl
+          ? 'Sin cámara IA asignada a esta caja. Pulse "URL" para enlazar una cámara.'
+          : isStreamReady
+            ? `Cámara #${visionStatus?.source ?? 'auto'} activa en ${visionApiUrl}.`
+            : `Esperando conexión automática en ${visionApiUrl}.`}
+      </p>
+    </div>
+  )
+}
 
 const SENSOR_META = {
   rc522: { label: 'RC522', name: 'Lector RFID', Icon: Radio },
@@ -52,6 +499,7 @@ function buildInitialStations() {
   return [
     {
       id: STATION_ID,
+      deviceNum: 1,
       name: 'Caja 1 · Pasillo Central',
       status: 'libre',
       weight: 0,
@@ -59,10 +507,11 @@ function buildInitialStations() {
       lastActivity: null,
       presence: false,
       doorOpen: false,
-      sensors: { rc522: 'activo', hx711: 'activo', proximidad: 'activo', magnetico: 'activo' }
+      sensors: { rc522: 'activo', hx711: 'activo', proximidad: 'activo', magnetico: 'activo', vision_ia: 'espera' }
     },
     {
       id: 'CAJA_IOT_02',
+      deviceNum: 2,
       name: 'Caja 2 · Pasillo Lateral',
       status: 'en_espera',
       weight: 0,
@@ -70,10 +519,11 @@ function buildInitialStations() {
       lastActivity: null,
       presence: false,
       doorOpen: false,
-      sensors: { rc522: 'espera', hx711: 'espera', proximidad: 'espera', magnetico: 'espera' }
+      sensors: { rc522: 'espera', hx711: 'espera', proximidad: 'espera', magnetico: 'espera', vision_ia: 'espera' }
     },
     {
       id: 'CAJA_IOT_03',
+      deviceNum: 3,
       name: 'Caja 3 · Express',
       status: 'en_espera',
       weight: 0,
@@ -81,7 +531,7 @@ function buildInitialStations() {
       lastActivity: null,
       presence: false,
       doorOpen: false,
-      sensors: { rc522: 'espera', hx711: 'espera', proximidad: 'espera', magnetico: 'espera' }
+      sensors: { rc522: 'espera', hx711: 'espera', proximidad: 'espera', magnetico: 'espera', vision_ia: 'espera' }
     }
   ]
 }
@@ -112,6 +562,7 @@ export default function ManagerStationsView({ realtimeOk }) {
   const [loading, setLoading] = useState(true)
   const [realtimeConnected, setRealtimeConnected] = useState(false)
   const [toast, setToast] = useState(null)
+  const [unlockSignals, setUnlockSignals] = useState({})
   const toastTimer = useRef(null)
 
   const showToast = useCallback((message, type = 'success') => {
@@ -122,11 +573,12 @@ export default function ManagerStationsView({ realtimeOk }) {
 
   useEffect(() => () => clearTimeout(toastTimer.current), [])
 
-  const applyReading = useCallback((reading, stationId = STATION_ID) => {
+  const applyReading = useCallback((reading, stationIdOverride = null) => {
     if (!reading) return
     const type = normalizeSensorType(reading.sensor_type)
     if (!type) return
 
+    const stationId = stationIdOverride || resolveStationIdFromReading(reading)
     const value = parseFloat(reading.numeric_value ?? 0)
     const createdAt = reading.created_at || new Date().toISOString()
 
@@ -235,12 +687,48 @@ export default function ManagerStationsView({ realtimeOk }) {
     )
   }, [stations])
 
+  const handleVisionSensorChange = useCallback((stationId, sensorState) => {
+    setStations((prev) =>
+      prev.map((station) => {
+        if (station.id !== stationId) return station
+        if (station.sensors.vision_ia === sensorState) return station
+        return {
+          ...station,
+          sensors: { ...station.sensors, vision_ia: sensorState }
+        }
+      })
+    )
+  }, [])
+
+  const handleVisionAlert = useCallback(
+    (stationId, visionStatus) => {
+      setStations((prev) =>
+        prev.map((station) =>
+          station.id === stationId
+            ? {
+                ...station,
+                status: 'alerta',
+                lastActivity: new Date().toISOString(),
+                sensors: { ...station.sensors, vision_ia: 'activo' }
+              }
+            : station
+        )
+      )
+      showToast(
+        `⚠️ ${stationId}: Alerta Visión IA (${visionStatus?.main_action || 'posible ocultamiento'})`,
+        'error'
+      )
+    },
+    [showToast]
+  )
+
   function updateStation(id, updater) {
     setStations((prev) => prev.map((station) => (station.id === id ? updater(station) : station)))
   }
 
   function handleUnlock(id) {
     updateStation(id, (station) => ({ ...station, status: 'libre', weight: 0 }))
+    setUnlockSignals((prev) => ({ ...prev, [id]: (prev[id] || 0) + 1 }))
     showToast(`🔓 ${id}: caja autorizada y desbloqueada`)
   }
 
@@ -263,8 +751,20 @@ export default function ManagerStationsView({ realtimeOk }) {
       doorOpen: false,
       sensors:
         station.id === STATION_ID
-          ? { rc522: 'activo', hx711: 'activo', proximidad: 'activo', magnetico: 'activo' }
-          : { rc522: 'espera', hx711: 'espera', proximidad: 'espera', magnetico: 'espera' }
+          ? {
+              rc522: 'activo',
+              hx711: 'activo',
+              proximidad: 'activo',
+              magnetico: 'activo',
+              vision_ia: station.sensors.vision_ia || 'espera'
+            }
+          : {
+              rc522: 'espera',
+              hx711: 'espera',
+              proximidad: 'espera',
+              magnetico: 'espera',
+              vision_ia: station.sensors.vision_ia || 'espera'
+            }
     }))
     showToast(`🔄 ${id}: estación reiniciada correctamente`)
   }
@@ -411,6 +911,14 @@ export default function ManagerStationsView({ realtimeOk }) {
                 })}
               </div>
 
+              <StationVisionPanel
+                station={station}
+                unlockSignal={unlockSignals[station.id] || 0}
+                onVisionSensorChange={handleVisionSensorChange}
+                onVisionAlert={handleVisionAlert}
+                onToast={showToast}
+              />
+
               <div className="station-actions">
                 <button
                   type="button"
@@ -510,7 +1018,7 @@ export default function ManagerStationsView({ realtimeOk }) {
                     <tr key={reading.id || `${reading.created_at}-${index}`}>
                       <td>{reading.created_at ? formatExactDateTimeLaPaz(reading.created_at) : '—'}</td>
                       <td>
-                        <code>{STATION_ID}</code>
+                        <code>{resolveStationIdFromReading(reading)}</code>
                       </td>
                       <td>
                         <span className={`feed-sensor ${type || 'unknown'}`}>
