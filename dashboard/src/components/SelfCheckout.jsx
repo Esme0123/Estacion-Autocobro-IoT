@@ -20,9 +20,10 @@ import {
   Sparkles,
   HelpCircle
 } from 'lucide-react'
-import { supabase, recordCompletedPurchase } from '../supabaseClient'
+import { supabase, recordCompletedPurchase, getLatestSensorReadingsMap } from '../supabaseClient'
 import { ROLE, normalizeRole } from '../utils/roles'
 import { parseMagneticState } from '../utils/sensorAnalytics'
+import { ensureAudioUnlocked, playDoorBlockedWarning } from '../utils/alarmAudio'
 import SplitFlapText from './SplitFlapText'
 import TiltedCard from './TiltedCard'
 import './SelfCheckout.css'
@@ -69,7 +70,22 @@ export default function SelfCheckout({ products, onStockUpdated, role, onShowTut
   
   // Sensores de salida (Magnético / Proximidad)
   const [exitDetected, setExitDetected] = useState(false)
+  const [isDoorOpen, setIsDoorOpen] = useState(false)
   const [toast, setToast] = useState(null)
+
+  useEffect(() => {
+    ensureAudioUnlocked()
+    let cancelled = false
+    ;(async () => {
+      const latest = await getLatestSensorReadingsMap(['magnetico'])
+      if (!cancelled && latest.magnetico) {
+        setIsDoorOpen(parseMagneticState(latest.magnetico).isOpen)
+      }
+    })()
+    return () => {
+      cancelled = true
+    }
+  }, [])
 
   const showToast = (message, type = 'success') => {
     setToast({ message, type })
@@ -153,7 +169,9 @@ export default function SelfCheckout({ products, onStockUpdated, role, onShowTut
 
     // 3. Sensor de Salida (Magnético / Proximidad)
     if (reading.sensor_type === 'magnetico') {
-      if (parseMagneticState(reading).isOpen) {
+      const mState = parseMagneticState(reading)
+      setIsDoorOpen(mState.isOpen)
+      if (mState.isOpen) {
         setExitDetected(true)
         playBeep(1200, 'sine', 0.3)
       }
@@ -252,6 +270,11 @@ export default function SelfCheckout({ products, onStockUpdated, role, onShowTut
   // -------------------------------------------------------------
   async function handleConfirmPayment() {
     if (cart.length === 0) return
+    if (isDoorOpen) {
+      playDoorBlockedWarning()
+      showToast('🚪 Puerta abierta: cierre la puerta de la estación para poder pagar', 'error')
+      return
+    }
     setIsProcessingPay(true)
 
     try {
@@ -635,14 +658,26 @@ export default function SelfCheckout({ products, onStockUpdated, role, onShowTut
               </div>
             </div>
 
-            {/* Botón de Proceder al Pago (Condicionado al peso válido) */}
+            {/* Botón de Proceder al Pago (Condicionado al peso válido y puerta cerrada) */}
             <button
               type="button"
-              disabled={!isWeightValid}
-              onClick={() => setStep('PAYMENT')}
-              className={`pay-button ${isWeightValid ? 'ready' : 'waiting'}`}
+              disabled={!isWeightValid || isDoorOpen}
+              onClick={() => {
+                if (isDoorOpen) {
+                  playDoorBlockedWarning()
+                  showToast('🚪 Cierre la puerta de la estación para poder pagar', 'error')
+                  return
+                }
+                setStep('PAYMENT')
+              }}
+              className={`pay-button ${isWeightValid && !isDoorOpen ? 'ready' : 'waiting'}`}
             >
-              {isWeightValid ? (
+              {isDoorOpen ? (
+                <>
+                  <ShieldAlert size={18} />
+                  <span>Puerta abierta — Cierre la puerta para pagar</span>
+                </>
+              ) : isWeightValid ? (
                 <>
                   <Sparkles size={18} />
                   <span>Proceder al Pago (Peso Correcto)</span>
@@ -725,6 +760,27 @@ export default function SelfCheckout({ products, onStockUpdated, role, onShowTut
               </div>
             )}
 
+            {isDoorOpen && (
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 8,
+                  marginTop: 14,
+                  padding: '10px 12px',
+                  borderRadius: 12,
+                  border: '1.5px solid var(--coral)',
+                  background: 'var(--coral-light)',
+                  color: 'var(--coral-dark)',
+                  fontSize: 12,
+                  fontWeight: 700
+                }}
+              >
+                <ShieldAlert size={16} />
+                <span>Pago bloqueado: la puerta está abierta. Ciérrela para confirmar el pago.</span>
+              </div>
+            )}
+
             <div style={{ display: 'flex', gap: 10, marginTop: 20 }}>
               <button
                 type="button"
@@ -740,7 +796,7 @@ export default function SelfCheckout({ products, onStockUpdated, role, onShowTut
                 className="btn-primary confirm-payment-btn"
                 style={{ flex: 2 }}
                 onClick={handleConfirmPayment}
-                disabled={isProcessingPay}
+                disabled={isProcessingPay || isDoorOpen}
               >
                 {isProcessingPay ? 'Procesando Transacción...' : `Confirmar Pago Bs. ${cartTotalAmount.toFixed(2)}`}
               </button>

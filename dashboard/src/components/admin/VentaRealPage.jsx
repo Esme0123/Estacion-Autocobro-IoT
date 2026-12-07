@@ -19,11 +19,19 @@ import {
   ShieldCheck,
   ShoppingBag,
   Sparkles,
+  Volume2,
+  VolumeX,
   Wifi,
   WifiOff
 } from 'lucide-react'
 import GlassIcon from '../GlassIcon'
 import SplitFlapText from '../SplitFlapText'
+import {
+  ensureAudioUnlocked,
+  playLoudCameraAlarm,
+  stopLoudAlarm,
+  playDoorBlockedWarning
+} from '../../utils/alarmAudio'
 import {
   supabase,
   recordCompletedPurchase,
@@ -155,6 +163,7 @@ export default function VentaRealPage({ products = [], onSaleCompleted, realtime
   const [showCameraFeed, setShowCameraFeed] = useState(true)
   const [videoError, setVideoError] = useState(false)
   const [feedNonce, setFeedNonce] = useState(0)
+  const [alarmMuted, setAlarmMuted] = useState(false)
 
   // -------------------------------------------------------------
   // 4. ESTADO DEL ESCENARIO 1 (VENTA DE AZÚCAR)
@@ -172,6 +181,8 @@ export default function VentaRealPage({ products = [], onSaleCompleted, realtime
   const [s1Step, setS1Step] = useState('SELECT') // SELECT | WAIT_RFID | WAIT_WEIGHT | READY_PAYMENT | WAIT_DOOR_OPEN | WAIT_DOOR_CLOSE | COMPLETED
   const [s1ScannedUid, setS1ScannedUid] = useState(null)
   const [s1ValidatedWeight, setS1ValidatedWeight] = useState(null)
+  const [s1ProximityConfirmed, setS1ProximityConfirmed] = useState(false)
+  const [s1ProximityInfo, setS1ProximityInfo] = useState(null)
   const [s1PaymentMethod, setS1PaymentMethod] = useState('TARJETA')
   const [s1DoorOpenedAt, setS1DoorOpenedAt] = useState(null)
   const [s1DoorClosedAt, setS1DoorClosedAt] = useState(null)
@@ -187,9 +198,12 @@ export default function VentaRealPage({ products = [], onSaleCompleted, realtime
   const [s2Step, setS2Step] = useState('SELECT') // SELECT | P1_RFID | P1_WEIGHT | P2_RFID | P2_WEIGHT | READY_PAYMENT | WAIT_DOOR_OPEN | WAIT_DOOR_CLOSE | COMPLETED
   const [s2P1Uid, setS2P1Uid] = useState(null)
   const [s2P1Weight, setS2P1Weight] = useState(null)
+  const [s2P1ProximityConfirmed, setS2P1ProximityConfirmed] = useState(false)
   const [s2P2Uid, setS2P2Uid] = useState(null)
   const [s2TotalWeight, setS2TotalWeight] = useState(null)
   const [s2P2DeltaWeight, setS2P2DeltaWeight] = useState(null)
+  const [s2P2ProximityConfirmed, setS2P2ProximityConfirmed] = useState(false)
+  const [s2ProximityInfo, setS2ProximityInfo] = useState(null)
   const [s2PaymentMethod, setS2PaymentMethod] = useState('TARJETA')
   const [s2DoorOpenedAt, setS2DoorOpenedAt] = useState(null)
   const [s2DoorClosedAt, setS2DoorClosedAt] = useState(null)
@@ -211,7 +225,13 @@ export default function VentaRealPage({ products = [], onSaleCompleted, realtime
   const prevDoorOpenRef = useRef(false)
   const prevProximityPresentRef = useRef(null)
   const prevCameraReadyRef = useRef(false)
+  const lastCameraAlarmActiveRef = useRef(false)
   const s3AlertLoggedRef = useRef(false)
+
+  useEffect(() => {
+    ensureAudioUnlocked()
+    return () => stopLoudAlarm()
+  }, [])
 
   // Inicializar productos seleccionados por defecto al cargar catálogo
   useEffect(() => {
@@ -347,8 +367,9 @@ export default function VentaRealPage({ products = [], onSaleCompleted, realtime
       setS3Step('UNAUTHORIZED_ALERT')
       setS3AlertInfo(alertPayload)
       setS3Incidents((prev) => [alertPayload, ...prev].slice(0, 15))
-      playTone(240, 'sawtooth', 0.32)
-      setTimeout(() => playTone(200, 'sawtooth', 0.35), 220)
+      if (!alarmMuted) {
+        playLoudCameraAlarm({ pulses: 5, volume: 1.0 })
+      }
       addLog(
         `🚨 VENTA NO AUTORIZADA: ${alertPayload.productName} (${reasons.join(' + ')})`,
         'error'
@@ -663,13 +684,25 @@ export default function VentaRealPage({ products = [], onSaleCompleted, realtime
           } else if (diff1 <= toleranceG) {
             setS2P1Weight(val)
             setS2Warning('')
-            setS2Step('P2_RFID')
             playTone(880, 'triangle', 0.14)
-            addLog(
-              `⚖️ [Escenario 2] ${s2Prod1.name} validado (${val.toFixed(1)} g). Ahora acerque RFID de ${s2Prod2?.name}.`,
-              'ok'
-            )
+            if (s2P1ProximityConfirmed || proximityState.isPresent) {
+              if (!s2P1ProximityConfirmed) {
+                setS2P1ProximityConfirmed(true)
+                setS2ProximityInfo({ label: proximityState.label, time: nowIso })
+              }
+              setS2Step('P2_RFID')
+              addLog(
+                `⚖️ [Escenario 2] ${s2Prod1.name} validado (${val.toFixed(1)} g + cercanía confirmada). Ahora acerque RFID de ${s2Prod2?.name}.`,
+                'ok'
+              )
+            } else {
+              addLog(
+                `⚖️ [Escenario 2] Peso de ${s2Prod1.name} validado (${val.toFixed(1)} g). Esperando señal de cercanía al colocar el objeto...`,
+                'info'
+              )
+            }
           } else {
+            setS2P1Weight(null)
             setS2Warning(
               `Peso de "${s2Prod1.name}" fuera de tolerancia: ${val.toFixed(1)} g vs ${expected1} g (dif. ${diff1.toFixed(1)} g). Corrija antes de continuar.`
             )
@@ -808,6 +841,59 @@ export default function VentaRealPage({ products = [], onSaleCompleted, realtime
         setLatestProximity(reading)
         if (isInitialSnapshot) return
 
+        // Escenario 1: Confirmar cercanía al colocar el objeto (durante RFID o pesaje)
+        if (
+          scenario === 1 &&
+          (s1Step === 'WAIT_RFID' || s1Step === 'WAIT_WEIGHT') &&
+          pState.isPresent &&
+          !s1ProximityConfirmed
+        ) {
+          setS1ProximityConfirmed(true)
+          setS1ProximityInfo({ label: pState.label, time: nowIso })
+          playTone(680, 'sine', 0.1)
+          addLog(
+            `📏 [Escenario 1] Cercanía presenciada al colocar el objeto (${pState.label})`,
+            'ok'
+          )
+        }
+
+        // Escenario 2: Confirmar cercanía al colocar Azúcar (P1) y Fideo (P2)
+        if (
+          scenario === 2 &&
+          (s2Step === 'P1_RFID' || s2Step === 'P1_WEIGHT') &&
+          pState.isPresent &&
+          !s2P1ProximityConfirmed
+        ) {
+          setS2P1ProximityConfirmed(true)
+          setS2ProximityInfo({ label: pState.label, time: nowIso })
+          playTone(680, 'sine', 0.1)
+          addLog(
+            `📏 [Escenario 2] Cercanía presenciada al colocar ${s2Prod1?.name || 'Azúcar'} (${pState.label})`,
+            'ok'
+          )
+          // Si el peso del producto 1 ya había sido validado, avanzar automáticamente a P2_RFID
+          if (s2Step === 'P1_WEIGHT' && s2P1Weight != null) {
+            setS2Step('P2_RFID')
+            addLog(
+              `✓ [Escenario 2] ${s2Prod1?.name} completo (peso + cercanía). Ahora acerque RFID de ${s2Prod2?.name}.`,
+              'ok'
+            )
+          }
+        } else if (
+          scenario === 2 &&
+          (s2Step === 'P2_RFID' || s2Step === 'P2_WEIGHT') &&
+          pState.isPresent &&
+          !s2P2ProximityConfirmed
+        ) {
+          setS2P2ProximityConfirmed(true)
+          setS2ProximityInfo({ label: pState.label, time: nowIso })
+          playTone(720, 'sine', 0.1)
+          addLog(
+            `📏 [Escenario 2] Cercanía presenciada al colocar ${s2Prod2?.name || 'Fideo'} (${pState.label})`,
+            'ok'
+          )
+        }
+
         // Escenario 3: Retiro / salida de la zona de venta con producto RFID sin validar ni cobrar
         if (scenario === 3 && s3Step === 'MONITORING' && s3UnpaidItems.length > 0) {
           const leftZone = (wasPresent === true && !pState.isPresent) || (!pState.isPresent && s3UnpaidItems.length > 0)
@@ -837,18 +923,23 @@ export default function VentaRealPage({ products = [], onSaleCompleted, realtime
       scenario,
       s1Step,
       s1Product,
+      s1ProximityConfirmed,
       s2Step,
       s2Prod1,
       s2Prod2,
       s2P1Weight,
+      s2P1ProximityConfirmed,
+      s2P2ProximityConfirmed,
       s3Step,
       s3UnpaidItems,
       products,
       toleranceG,
       doorOpenValue,
       liveWeightG,
+      proximityState,
       isVisionBagOrConcealment,
       visionAction,
+      alarmMuted,
       addLog,
       finalizeScenario1Purchase,
       finalizeScenario2Purchase,
@@ -968,6 +1059,53 @@ export default function VentaRealPage({ products = [], onSaleCompleted, realtime
     return () => clearTimeout(t)
   }, [showCameraFeed, videoError, isCameraReady])
 
+  // Alarma sonora fuerte automática cuando la cámara IA detecta ocultamiento o alerta en cualquier escenario
+  useEffect(() => {
+    const isHardVisionAlert =
+      visionOnline &&
+      (visionStatus?.action_level === 'alert' ||
+        visionRisk >= VISION_ALERT_THRESHOLD ||
+        isVisionBagOrConcealment)
+
+    if (!isHardVisionAlert) {
+      lastCameraAlarmActiveRef.current = false
+      return
+    }
+
+    if (lastCameraAlarmActiveRef.current) return
+    lastCameraAlarmActiveRef.current = true
+
+    if (!alarmMuted) {
+      playLoudCameraAlarm({ pulses: 4, volume: 0.95 })
+    }
+    addLog(
+      `🔊 Alarma fuerte activada por Cámara IA (${visionAction} · Riesgo ${Math.round(visionRisk * 100)}%)`,
+      'error'
+    )
+  }, [visionOnline, visionStatus?.action_level, visionRisk, isVisionBagOrConcealment, visionAction, alarmMuted, addLog])
+
+  // Si la proximidad ya está activa al entrar en fase de colocación, confirmar cercanía automáticamente
+  useEffect(() => {
+    if (scenario === 1 && s1Step === 'WAIT_WEIGHT' && !s1ProximityConfirmed && proximityState.isPresent) {
+      setS1ProximityConfirmed(true)
+      setS1ProximityInfo({ label: proximityState.label, time: latestProximity?.created_at || new Date().toISOString() })
+      addLog(`📏 [Escenario 1] Cercanía confirmada al colocar objeto (${proximityState.label})`, 'ok')
+    }
+  }, [scenario, s1Step, s1ProximityConfirmed, proximityState, latestProximity, addLog])
+
+  useEffect(() => {
+    if (scenario === 2 && s2Step === 'P1_WEIGHT' && !s2P1ProximityConfirmed && proximityState.isPresent) {
+      setS2P1ProximityConfirmed(true)
+      setS2ProximityInfo({ label: proximityState.label, time: latestProximity?.created_at || new Date().toISOString() })
+      addLog(`📏 [Escenario 2] Cercanía confirmada al colocar ${s2Prod1?.name || 'Azúcar'} (${proximityState.label})`, 'ok')
+    }
+    if (scenario === 2 && s2Step === 'P2_WEIGHT' && !s2P2ProximityConfirmed && proximityState.isPresent) {
+      setS2P2ProximityConfirmed(true)
+      setS2ProximityInfo({ label: proximityState.label, time: latestProximity?.created_at || new Date().toISOString() })
+      addLog(`📏 [Escenario 2] Cercanía confirmada al colocar ${s2Prod2?.name || 'Fideo'} (${proximityState.label})`, 'ok')
+    }
+  }, [scenario, s2Step, s2P1ProximityConfirmed, s2P2ProximityConfirmed, proximityState, latestProximity, s2Prod1, s2Prod2, addLog])
+
   // En Escenario 3, si la cámara detecta ocultamiento/mochila mientras hay un producto RFID sin cobrar (o alerta directa >= umbral)
   useEffect(() => {
     if (scenario !== 3 || s3Step !== 'MONITORING') return
@@ -1032,6 +1170,8 @@ export default function VentaRealPage({ products = [], onSaleCompleted, realtime
     setS1Step('SELECT')
     setS1ScannedUid(null)
     setS1ValidatedWeight(null)
+    setS1ProximityConfirmed(false)
+    setS1ProximityInfo(null)
     setS1DoorOpenedAt(null)
     setS1DoorClosedAt(null)
     setS1Warning('')
@@ -1045,6 +1185,8 @@ export default function VentaRealPage({ products = [], onSaleCompleted, realtime
     }
     setS1ScannedUid(null)
     setS1ValidatedWeight(null)
+    setS1ProximityConfirmed(false)
+    setS1ProximityInfo(null)
     setS1DoorOpenedAt(null)
     setS1DoorClosedAt(null)
     setS1Warning('')
@@ -1058,40 +1200,51 @@ export default function VentaRealPage({ products = [], onSaleCompleted, realtime
       setS1Warning('No se puede avanzar al cobro mientras el peso no coincida dentro de la tolerancia.')
       return
     }
+    if (!s1ProximityConfirmed) {
+      setS1Warning('Aún no se ha presenciado cercanía en el sensor de proximidad al colocar el objeto. Acerque la mano/producto frente al sensor.')
+      return
+    }
+    if (doorState.isOpen) {
+      playDoorBlockedWarning()
+      setS1Warning('La puerta está abierta. Debe cerrar la puerta antes de avanzar al pago.')
+      return
+    }
     setS1ValidatedWeight(liveWeightG)
     setS1Warning('')
     setS1Step('READY_PAYMENT')
-    addLog(`💳 [Escenario 1] Peso confirmado (${liveWeightG?.toFixed(1)} g). Listo para cobro.`, 'ok')
+    addLog(`💳 [Escenario 1] Peso (${liveWeightG?.toFixed(1)} g) y cercanía confirmados. Listo para cobro.`, 'ok')
   }
 
   function confirmScenario1Payment() {
-    if (!s1ValidatedWeight || !s1ScannedUid) {
-      setS1Warning('Faltan validaciones obligatorias (RFID y peso) antes de confirmar el pago.')
+    if (!s1ValidatedWeight || !s1ScannedUid || !s1ProximityConfirmed) {
+      setS1Warning('Faltan validaciones obligatorias (RFID, cercanía y peso) antes de confirmar el pago.')
+      return
+    }
+    if (doorState.isOpen) {
+      playDoorBlockedWarning()
+      setS1Warning('🚫 Pago bloqueado: la puerta está ABIERTA. Cierre la puerta de la estación para poder pagar.')
+      addLog('🚫 [Escenario 1] Intento de pago bloqueado porque la puerta está abierta.', 'error')
       return
     }
     setS1Warning('')
     playTone(1000, 'sine', 0.16)
-    if (doorState.isOpen) {
-      setS1DoorOpenedAt(new Date().toISOString())
-      setS1Step('WAIT_DOOR_CLOSE')
-      setS1Warning('La puerta ya se encontraba abierta. Retire el producto y ciérrela para concluir la venta.')
-      addLog('💳 [Escenario 1] Pago confirmado. Puerta ya abierta: esperando cierre...', 'info')
-    } else {
-      setS1Step('WAIT_DOOR_OPEN')
-      addLog(
-        `💳 [Escenario 1] Pago confirmado (${s1PaymentMethod}). Esperando apertura y cierre de puerta...`,
-        'ok'
-      )
-    }
+    setS1Step('WAIT_DOOR_OPEN')
+    addLog(
+      `💳 [Escenario 1] Pago confirmado (${s1PaymentMethod}). Puerta cerrada verificada: ahora abra y cierre la puerta para retirar.`,
+      'ok'
+    )
   }
 
   function resetScenario2() {
     setS2Step('SELECT')
     setS2P1Uid(null)
     setS2P1Weight(null)
+    setS2P1ProximityConfirmed(false)
     setS2P2Uid(null)
     setS2TotalWeight(null)
     setS2P2DeltaWeight(null)
+    setS2P2ProximityConfirmed(false)
+    setS2ProximityInfo(null)
     setS2DoorOpenedAt(null)
     setS2DoorClosedAt(null)
     setS2Warning('')
@@ -1109,9 +1262,12 @@ export default function VentaRealPage({ products = [], onSaleCompleted, realtime
     }
     setS2P1Uid(null)
     setS2P1Weight(null)
+    setS2P1ProximityConfirmed(false)
     setS2P2Uid(null)
     setS2TotalWeight(null)
     setS2P2DeltaWeight(null)
+    setS2P2ProximityConfirmed(false)
+    setS2ProximityInfo(null)
     setS2DoorOpenedAt(null)
     setS2DoorClosedAt(null)
     setS2Warning('')
@@ -1130,35 +1286,45 @@ export default function VentaRealPage({ products = [], onSaleCompleted, realtime
       )
       return
     }
+    if (!s2P1ProximityConfirmed || !s2P2ProximityConfirmed) {
+      setS2Warning(
+        'Falta confirmar la cercanía del sensor de proximidad al colocar el producto sobre la balanza.'
+      )
+      return
+    }
+    if (doorState.isOpen) {
+      playDoorBlockedWarning()
+      setS2Warning('La puerta está abierta. Ciérrela antes de pasar al cobro.')
+      return
+    }
     setS2TotalWeight(liveWeightG)
     setS2P2DeltaWeight(s2LiveDeltaP2)
     setS2Warning('')
     setS2Step('READY_PAYMENT')
     addLog(
-      `💳 [Escenario 2] Ambos productos y peso acumulado validados (${liveWeightG?.toFixed(1)} g). Listo para cobro.`,
+      `💳 [Escenario 2] Ambos productos, peso acumulado (${liveWeightG?.toFixed(1)} g) y cercanía validados. Listo para cobro.`,
       'ok'
     )
   }
 
   function confirmScenario2Payment() {
-    if (!s2P1Uid || !s2P2Uid || !s2P1Weight || !s2TotalWeight) {
-      setS2Warning('No se puede completar el cobro sin la validación RFID y de peso de ambos productos.')
+    if (!s2P1Uid || !s2P2Uid || !s2P1Weight || !s2TotalWeight || !s2P1ProximityConfirmed || !s2P2ProximityConfirmed) {
+      setS2Warning('No se puede completar el cobro sin la validación RFID, cercanía y peso de ambos productos.')
+      return
+    }
+    if (doorState.isOpen) {
+      playDoorBlockedWarning()
+      setS2Warning('🚫 Pago bloqueado: la puerta está ABIERTA. Cierre la puerta de la estación para poder pagar.')
+      addLog('🚫 [Escenario 2] Intento de pago bloqueado porque la puerta está abierta.', 'error')
       return
     }
     setS2Warning('')
     playTone(1000, 'sine', 0.16)
-    if (doorState.isOpen) {
-      setS2DoorOpenedAt(new Date().toISOString())
-      setS2Step('WAIT_DOOR_CLOSE')
-      setS2Warning('La puerta ya se encontraba abierta. Retire ambos productos y cierre la puerta para finalizar.')
-      addLog('💳 [Escenario 2] Pago confirmado. Puerta ya abierta: esperando cierre...', 'info')
-    } else {
-      setS2Step('WAIT_DOOR_OPEN')
-      addLog(
-        `💳 [Escenario 2] Pago total confirmado (${s2PaymentMethod}). Esperando apertura y cierre de puerta...`,
-        'ok'
-      )
-    }
+    setS2Step('WAIT_DOOR_OPEN')
+    addLog(
+      `💳 [Escenario 2] Pago total confirmado (${s2PaymentMethod}). Puerta cerrada verificada: ahora abra y cierre la puerta para retirar.`,
+      'ok'
+    )
   }
 
   function startScenario3() {
@@ -1527,17 +1693,46 @@ export default function VentaRealPage({ products = [], onSaleCompleted, realtime
                     </div>
                   </div>
 
+                  <div className="vr-door-cycle">
+                    <div className={`vr-door-step ${s1ProximityConfirmed ? 'done' : 'active'}`}>
+                      <Activity size={18} />
+                      <div>
+                        <div>Cercanía al colocar objeto (Proximidad)</div>
+                        <small>
+                          {s1ProximityConfirmed
+                            ? `✓ Confirmada · ${s1ProximityInfo?.label || 'Presencia detectada'}`
+                            : `Esperando cercanía (${proximityState.label})`}
+                        </small>
+                      </div>
+                    </div>
+                    <div className={`vr-door-step ${!doorState.isOpen ? 'done' : 'active'}`}>
+                      {doorState.isOpen ? <DoorOpen size={18} /> : <DoorClosed size={18} />}
+                      <div>
+                        <div>Estado de puerta para cobro</div>
+                        <small>
+                          {doorState.isOpen
+                            ? '⚠️ Puerta abierta — ciérrela antes de pagar'
+                            : '✓ Puerta cerrada (habilitada para cobro)'}
+                        </small>
+                      </div>
+                    </div>
+                  </div>
+
                   <button
                     type="button"
                     className="btn-primary"
-                    disabled={!s1WeightValid}
+                    disabled={!s1WeightValid || !s1ProximityConfirmed || doorState.isOpen}
                     onClick={proceedScenario1ToPayment}
-                    style={{ opacity: s1WeightValid ? 1 : 0.55 }}
+                    style={{ opacity: s1WeightValid && s1ProximityConfirmed && !doorState.isOpen ? 1 : 0.55 }}
                   >
                     <Sparkles size={17} />
-                    {s1WeightValid
-                      ? `Continuar al Cobro (${formatBs(s1Product?.price || 0)})`
-                      : 'Esperando peso válido en la balanza...'}
+                    {doorState.isOpen
+                      ? 'Cierre la puerta para continuar al cobro'
+                      : !s1WeightValid
+                        ? 'Esperando peso válido en la balanza...'
+                        : !s1ProximityConfirmed
+                          ? 'Esperando cercanía al colocar el objeto...'
+                          : `Continuar al Cobro (${formatBs(s1Product?.price || 0)})`}
                   </button>
                 </>
               )}
@@ -1551,10 +1746,23 @@ export default function VentaRealPage({ products = [], onSaleCompleted, realtime
                       <strong>Producto validado · Importe a cobrar: {formatBs(s1Product?.price || 0)}</strong>
                       <p>
                         {s1Product?.name} · RFID <code>{s1ScannedUid}</code> · Peso verificado:{' '}
-                        <strong>{(s1ValidatedWeight ?? 0).toFixed(1)} g</strong>
+                        <strong>{(s1ValidatedWeight ?? 0).toFixed(1)} g</strong> · Cercanía confirmada ✓
                       </p>
                     </div>
                   </div>
+
+                  {doorState.isOpen && (
+                    <div className="vr-stage-banner critical">
+                      <DoorOpen size={22} style={{ flexShrink: 0 }} />
+                      <div>
+                        <strong>🚫 Pago bloqueado: la puerta está abierta</strong>
+                        <p>
+                          Por seguridad, la puerta debe permanecer <strong>CERRADA</strong> (señal{' '}
+                          <code>{doorOpenValue === 1 ? 0 : 1}</code>) para autorizar el pago. Cierre la puerta para habilitar el botón.
+                        </p>
+                      </div>
+                    </div>
+                  )}
 
                   <div className="vr-payment-methods">
                     {[
@@ -1574,8 +1782,17 @@ export default function VentaRealPage({ products = [], onSaleCompleted, realtime
                     ))}
                   </div>
 
-                  <button type="button" className="btn-primary" onClick={confirmScenario1Payment}>
-                    <CreditCard size={17} /> Confirmar Pago ({formatBs(s1Product?.price || 0)})
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    disabled={doorState.isOpen}
+                    onClick={confirmScenario1Payment}
+                    style={{ opacity: doorState.isOpen ? 0.55 : 1 }}
+                  >
+                    <CreditCard size={17} />
+                    {doorState.isOpen
+                      ? 'Pago bloqueado — Cierre la puerta para pagar'
+                      : `Confirmar Pago (${formatBs(s1Product?.price || 0)})`}
                   </button>
                 </>
               )}
@@ -1776,17 +1993,35 @@ export default function VentaRealPage({ products = [], onSaleCompleted, realtime
               )}
 
               {s2Step === 'P1_WEIGHT' && (
-                <div className={`vr-stage-banner ${s2P1WeightValid ? 'mint' : ''}`}>
-                  <Scale size={22} style={{ flexShrink: 0 }} />
-                  <div>
-                    <strong>Paso 2 · Coloque &ldquo;{s2Prod1?.name}&rdquo; sobre la balanza</strong>
-                    <p>
-                      Esperado: <strong>{s2W1.toFixed(1)} g</strong> (±{toleranceG} g) · Detectado:{' '}
-                      <strong>{liveWeightG != null ? `${liveWeightG.toFixed(1)} g` : 'Sin lectura'}</strong>. Al
-                      validar el peso, avanzará automáticamente al escaneo de {s2Prod2?.name}.
-                    </p>
+                <>
+                  <div className={`vr-stage-banner ${s2P1WeightValid && s2P1ProximityConfirmed ? 'mint' : ''}`}>
+                    <Scale size={22} style={{ flexShrink: 0 }} />
+                    <div>
+                      <strong>Paso 2 · Coloque &ldquo;{s2Prod1?.name}&rdquo; sobre la balanza</strong>
+                      <p>
+                        Esperado: <strong>{s2W1.toFixed(1)} g</strong> (±{toleranceG} g) · Detectado:{' '}
+                        <strong>{liveWeightG != null ? `${liveWeightG.toFixed(1)} g` : 'Sin lectura'}</strong> ·
+                        Cercanía al colocar: <strong>{s2P1ProximityConfirmed ? '✓ Confirmada' : 'Esperando proximidad...'}</strong>.
+                      </p>
+                    </div>
                   </div>
-                </div>
+                  <div className="vr-door-cycle">
+                    <div className={`vr-door-step ${s2P1ProximityConfirmed ? 'done' : 'active'}`}>
+                      <Activity size={18} />
+                      <div>
+                        <div>Cercanía al colocar {s2Prod1?.name}</div>
+                        <small>{s2P1ProximityConfirmed ? '✓ Cercanía presenciada' : `Actual: ${proximityState.label}`}</small>
+                      </div>
+                    </div>
+                    <div className={`vr-door-step ${s2P1WeightValid ? 'done' : 'active'}`}>
+                      <Scale size={18} />
+                      <div>
+                        <div>Peso de {s2Prod1?.name}</div>
+                        <small>{s2P1WeightValid ? `✓ ${liveWeightG?.toFixed(1)} g válido` : `Esperado ${s2W1} g ±${toleranceG} g`}</small>
+                      </div>
+                    </div>
+                  </div>
+                </>
               )}
 
               {s2Step === 'P2_RFID' && (
@@ -1795,7 +2030,7 @@ export default function VentaRealPage({ products = [], onSaleCompleted, realtime
                   <div>
                     <strong>Paso 3 · Mantenga &ldquo;{s2Prod1?.name}&rdquo; en la balanza y acerque el RFID de &ldquo;{s2Prod2?.name}&rdquo;</strong>
                     <p>
-                      {s2Prod1?.name} validado en <strong>{s2P1Weight?.toFixed(1)} g</strong>. Esperando UID{' '}
+                      {s2Prod1?.name} validado en <strong>{s2P1Weight?.toFixed(1)} g</strong> (cercanía ✓). Esperando UID{' '}
                       <code>{s2Prod2?.rfid_uid || s2Prod2?.barcode}</code>.
                     </p>
                   </div>
@@ -1804,12 +2039,12 @@ export default function VentaRealPage({ products = [], onSaleCompleted, realtime
 
               {s2Step === 'P2_WEIGHT' && (
                 <>
-                  <div className={`vr-stage-banner ${s2BothWeightsValid ? 'mint' : ''}`}>
-                    {s2BothWeightsValid ? <ShieldCheck size={22} style={{ flexShrink: 0 }} /> : <Scale size={22} style={{ flexShrink: 0 }} />}
+                  <div className={`vr-stage-banner ${s2BothWeightsValid && s2P2ProximityConfirmed ? 'mint' : ''}`}>
+                    {s2BothWeightsValid && s2P2ProximityConfirmed ? <ShieldCheck size={22} style={{ flexShrink: 0 }} /> : <Scale size={22} style={{ flexShrink: 0 }} />}
                     <div>
                       <strong>
-                        {s2BothWeightsValid
-                          ? '✓ Ambos productos y peso acumulado validados correctamente'
+                        {s2BothWeightsValid && s2P2ProximityConfirmed
+                          ? '✓ Ambos productos, peso acumulado y cercanía validados'
                           : `Paso 4 · Coloque "${s2Prod2?.name}" sobre la balanza junto con "${s2Prod1?.name}"`}
                       </strong>
                       <p>
@@ -1823,17 +2058,50 @@ export default function VentaRealPage({ products = [], onSaleCompleted, realtime
                     </div>
                   </div>
 
+                  <div className="vr-door-cycle">
+                    <div className={`vr-door-step ${s2P1ProximityConfirmed && s2P2ProximityConfirmed ? 'done' : 'active'}`}>
+                      <Activity size={18} />
+                      <div>
+                        <div>Cercanía al colocar objetos</div>
+                        <small>
+                          Azúcar: {s2P1ProximityConfirmed ? '✓' : '⏳'} · Fideo:{' '}
+                          {s2P2ProximityConfirmed ? '✓ Confirmada' : `Esperando (${proximityState.label})`}
+                        </small>
+                      </div>
+                    </div>
+                    <div className={`vr-door-step ${!doorState.isOpen ? 'done' : 'active'}`}>
+                      {doorState.isOpen ? <DoorOpen size={18} /> : <DoorClosed size={18} />}
+                      <div>
+                        <div>Estado de puerta para cobro</div>
+                        <small>
+                          {doorState.isOpen
+                            ? '⚠️ Puerta abierta — ciérrela antes de pagar'
+                            : '✓ Puerta cerrada (habilitada para cobro)'}
+                        </small>
+                      </div>
+                    </div>
+                  </div>
+
                   <button
                     type="button"
                     className="btn-primary"
-                    disabled={!s2BothWeightsValid}
+                    disabled={!s2BothWeightsValid || !s2P1ProximityConfirmed || !s2P2ProximityConfirmed || doorState.isOpen}
                     onClick={proceedScenario2ToPayment}
-                    style={{ opacity: s2BothWeightsValid ? 1 : 0.55 }}
+                    style={{
+                      opacity:
+                        s2BothWeightsValid && s2P1ProximityConfirmed && s2P2ProximityConfirmed && !doorState.isOpen
+                          ? 1
+                          : 0.55
+                    }}
                   >
                     <Sparkles size={17} />
-                    {s2BothWeightsValid
-                      ? `Continuar al Cobro Total (${formatBs(Number(s2Prod1?.price || 0) + Number(s2Prod2?.price || 0))})`
-                      : 'Esperando validación de ambos pesos acumulados...'}
+                    {doorState.isOpen
+                      ? 'Cierre la puerta para continuar al cobro'
+                      : !s2BothWeightsValid
+                        ? 'Esperando validación de ambos pesos acumulados...'
+                        : !s2P2ProximityConfirmed
+                          ? 'Esperando cercanía al colocar el segundo producto...'
+                          : `Continuar al Cobro Total (${formatBs(Number(s2Prod1?.price || 0) + Number(s2Prod2?.price || 0))})`}
                   </button>
                 </>
               )}
@@ -1849,10 +2117,23 @@ export default function VentaRealPage({ products = [], onSaleCompleted, realtime
                       </strong>
                       <p>
                         1) {s2Prod1?.name} ({s2P1Weight?.toFixed(1)} g) + 2) {s2Prod2?.name} ({s2P2DeltaWeight?.toFixed(1)} g) ={' '}
-                        <strong>{s2TotalWeight?.toFixed(1)} g</strong> totales verificados.
+                        <strong>{s2TotalWeight?.toFixed(1)} g</strong> totales · Cercanía confirmada ✓.
                       </p>
                     </div>
                   </div>
+
+                  {doorState.isOpen && (
+                    <div className="vr-stage-banner critical">
+                      <DoorOpen size={22} style={{ flexShrink: 0 }} />
+                      <div>
+                        <strong>🚫 Pago bloqueado: la puerta está abierta</strong>
+                        <p>
+                          La puerta debe estar <strong>CERRADA</strong> (señal{' '}
+                          <code>{doorOpenValue === 1 ? 0 : 1}</code>) para permitir el cobro de la venta. Cierre la puerta para continuar.
+                        </p>
+                      </div>
+                    </div>
+                  )}
 
                   <div className="vr-payment-methods">
                     {[
@@ -1872,9 +2153,17 @@ export default function VentaRealPage({ products = [], onSaleCompleted, realtime
                     ))}
                   </div>
 
-                  <button type="button" className="btn-primary" onClick={confirmScenario2Payment}>
-                    <CreditCard size={17} /> Confirmar Pago Total (
-                    {formatBs(Number(s2Prod1?.price || 0) + Number(s2Prod2?.price || 0))})
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    disabled={doorState.isOpen}
+                    onClick={confirmScenario2Payment}
+                    style={{ opacity: doorState.isOpen ? 0.55 : 1 }}
+                  >
+                    <CreditCard size={17} />
+                    {doorState.isOpen
+                      ? 'Pago bloqueado — Cierre la puerta para pagar'
+                      : `Confirmar Pago Total (${formatBs(Number(s2Prod1?.price || 0) + Number(s2Prod2?.price || 0))})`}
                   </button>
                 </>
               )}
@@ -2090,7 +2379,35 @@ export default function VentaRealPage({ products = [], onSaleCompleted, realtime
                 <Camera size={17} color="var(--coral)" />
                 Cámara de Supervisión IA
               </h2>
-              <div style={{ display: 'flex', gap: 6 }}>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  onClick={() => {
+                    if (alarmMuted) {
+                      setAlarmMuted(false)
+                    } else {
+                      playLoudCameraAlarm({ pulses: 2, volume: 0.95 })
+                    }
+                  }}
+                  style={{ padding: '5px 8px', fontSize: 11, color: 'var(--coral-dark)' }}
+                  title="Probar alarma sonora fuerte de la cámara"
+                >
+                  <Volume2 size={13} /> Probar Alarma
+                </button>
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  onClick={() => {
+                    stopLoudAlarm()
+                    setAlarmMuted((m) => !m)
+                  }}
+                  style={{ padding: '5px 8px', fontSize: 11 }}
+                  title={alarmMuted ? 'Activar alarma sonora fuerte' : 'Silenciar alarma'}
+                >
+                  {alarmMuted ? <VolumeX size={13} /> : <Volume2 size={13} />}
+                  <span>{alarmMuted ? 'Silenciada' : 'Sonido ON'}</span>
+                </button>
                 <button
                   type="button"
                   className="btn-ghost"

@@ -20,6 +20,7 @@ import {
 } from 'lucide-react'
 import { supabase, getSensorReadingsFromDB, insertSensorReading } from '../supabaseClient'
 import { formatExactDateTimeLaPaz, getRelativeTime, parseMagneticState } from '../utils/sensorAnalytics'
+import { ensureAudioUnlocked, playLoudCameraAlarm, stopLoudAlarm } from '../utils/alarmAudio'
 import SplitFlapText from './SplitFlapText'
 import GlassIcon from './GlassIcon'
 import TiltGlare from './TiltGlare'
@@ -43,22 +44,8 @@ const DEVICE_NUM_TO_STATION = {
   3: 'CAJA_IOT_03'
 }
 
-function playVisionBeep(freq = 260, type = 'sawtooth', duration = 0.2) {
-  try {
-    const AudioContext = window.AudioContext || window.webkitAudioContext
-    if (!AudioContext) return
-    const ctx = new AudioContext()
-    const osc = ctx.createOscillator()
-    const gain = ctx.createGain()
-    osc.type = type
-    osc.frequency.setValueAtTime(freq, ctx.currentTime)
-    gain.gain.setValueAtTime(0.12, ctx.currentTime)
-    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + duration)
-    osc.connect(gain)
-    gain.connect(ctx.destination)
-    osc.start()
-    osc.stop(ctx.currentTime + duration)
-  } catch {}
+function playVisionBeep() {
+  playLoudCameraAlarm({ pulses: 4, volume: 0.95 })
 }
 
 function getStationStorageKey(stationId) {
@@ -130,6 +117,11 @@ function StationVisionPanel({
 
   const lastVisionAlertRef = useRef(false)
   const prevCameraReadyRef = useRef(false)
+
+  useEffect(() => {
+    ensureAudioUnlocked()
+    return () => stopLoudAlarm()
+  }, [])
 
   const hasUrl = Boolean(visionApiUrl)
   const isModelReady = visionStatus?.ready !== false
@@ -207,18 +199,22 @@ function StationVisionPanel({
     return () => clearTimeout(retry)
   }, [showFeed, videoError, isStreamReady])
 
-  // Al dispararse una nueva alerta: evidencia + beep + registro en Supabase + alerta en la tarjeta
+  // Al dispararse una nueva alerta: evidencia + alarma fuerte + registro en Supabase + alerta en la tarjeta
   useEffect(() => {
     if (!visionStatus || !visionApiUrl) return
 
-    if (visionStatus.action_level !== 'alert') {
+    const alertNow =
+      visionStatus.action_level === 'alert' ||
+      (visionStatus.fused_risk ?? 0) >= VISION_ALERT_THRESHOLD
+
+    if (!alertNow) {
       lastVisionAlertRef.current = false
       return
     }
 
     if (lastVisionAlertRef.current) return
     lastVisionAlertRef.current = true
-    playVisionBeep(260, 'sawtooth', 0.2)
+    playVisionBeep()
     onVisionAlert(station.id, visionStatus)
 
     let cancelled = false
@@ -263,9 +259,10 @@ function StationVisionPanel({
     if (!isVisionAlert) setVisionAlertDismissed(false)
   }, [isVisionAlert])
 
-  // Si el gerente desbloquea la caja desde la botonera, descartar el banner visual
+  // Si el gerente desbloquea la caja desde la botonera, descartar el banner visual y silenciar alarma
   useEffect(() => {
     if (unlockSignal > 0 && isVisionAlert) {
+      stopLoudAlarm()
       setVisionAlertDismissed(true)
     }
   }, [unlockSignal, isVisionAlert])
@@ -403,6 +400,7 @@ function StationVisionPanel({
             type="button"
             className="vision-alert-dismiss"
             onClick={() => {
+              stopLoudAlarm()
               setVisionAlertDismissed(true)
               onToast(`✓ ${station.id}: Alerta de visión verificada`)
             }}
