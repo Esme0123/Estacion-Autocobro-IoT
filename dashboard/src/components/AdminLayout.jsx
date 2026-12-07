@@ -8,6 +8,7 @@ const BREADCRUMBS = {
   '/admin': [{ label: 'Admin' }, { label: 'Resumen' }],
   '/admin/productos': [{ label: 'Admin' }, { label: 'Gestión' }, { label: 'Productos' }],
   '/admin/ventas': [{ label: 'Admin' }, { label: 'Gestión' }, { label: 'Ventas' }],
+  '/admin/venta-real': [{ label: 'Admin' }, { label: 'Gestión' }, { label: 'Venta Real' }],
   '/admin/iot': [{ label: 'Admin' }, { label: 'Monitoreo IoT' }, { label: 'Resumen de Sensores' }],
   '/admin/lecturas': [{ label: 'Admin' }, { label: 'Monitoreo IoT' }, { label: 'Lecturas de Sensores' }]
 }
@@ -16,6 +17,7 @@ const PAGE_TITLES = {
   '/admin': 'Resumen',
   '/admin/productos': 'Productos',
   '/admin/ventas': 'Ventas',
+  '/admin/venta-real': 'Venta Real',
   '/admin/iot': 'Resumen de Sensores',
   '/admin/lecturas': 'Lecturas de Sensores'
 }

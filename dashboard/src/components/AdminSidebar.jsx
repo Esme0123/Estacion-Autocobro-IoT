@@ -8,6 +8,7 @@ import {
   ChevronLeft,
   ChevronRight,
   ShoppingCart,
+  ShoppingBag,
   LogOut,
   Sliders,
   X
@@ -27,7 +28,8 @@ const NAV = [
     section: 'Gestión',
     items: [
       { to: '/admin/productos', label: 'Productos', icon: Package },
-      { to: '/admin/ventas', label: 'Ventas', icon: Receipt }
+      { to: '/admin/ventas', label: 'Ventas', icon: Receipt },
+      { to: '/admin/venta-real', label: 'Venta Real', icon: ShoppingBag }
     ]
   },
   {

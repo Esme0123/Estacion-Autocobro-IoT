@@ -19,7 +19,7 @@ import {
   WifiOff
 } from 'lucide-react'
 import { supabase, getSensorReadingsFromDB, insertSensorReading } from '../supabaseClient'
-import { formatExactDateTimeLaPaz, getRelativeTime } from '../utils/sensorAnalytics'
+import { formatExactDateTimeLaPaz, getRelativeTime, parseMagneticState } from '../utils/sensorAnalytics'
 import SplitFlapText from './SplitFlapText'
 import GlassIcon from './GlassIcon'
 import TiltGlare from './TiltGlare'
@@ -550,7 +550,7 @@ function describeReading(reading) {
   if (type === 'hx711') return `${value.toFixed(1)} g`
   if (type === 'rc522') return reading?.rfid_uid ? `Tag ${reading.rfid_uid}` : 'Lectura de tag'
   if (type === 'proximidad') return value > 0 ? 'Presencia detectada' : 'Sin presencia'
-  if (type === 'magnetico') return value > 0 ? 'Puerta abierta' : 'Puerta cerrada'
+  if (type === 'magnetico') return parseMagneticState(reading).label
   if (type === 'vision_ia') return value >= 72 ? `Ocultamiento ${value.toFixed(0)}%` : 'Sin anomalías'
   return '—'
 }
@@ -607,7 +607,7 @@ export default function ManagerStationsView({ realtimeOk }) {
         }
 
         if (type === 'proximidad') next.presence = value > 0
-        if (type === 'magnetico') next.doorOpen = value > 0
+        if (type === 'magnetico') next.doorOpen = parseMagneticState(reading).isOpen
         if (type === 'vision_ia' && value >= 72) next.status = 'alerta'
 
         return next

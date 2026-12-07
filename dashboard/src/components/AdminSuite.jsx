@@ -5,6 +5,7 @@ import AdminLayout from './AdminLayout'
 import AdminResumen from './admin/AdminResumen'
 import ProductosPage from './admin/ProductosPage'
 import VentasPage from './admin/VentasPage'
+import VentaRealPage from './admin/VentaRealPage'
 import IoTResumen from './admin/IoTResumen'
 import SensorReadingsPage from './admin/SensorReadingsPage'
 
@@ -100,6 +101,19 @@ export default function AdminSuite({
               purchases={purchases}
               onRefresh={loadPurchases}
               loadingPurchases={loadingPurchases}
+            />
+          }
+        />
+        <Route
+          path="venta-real"
+          element={
+            <VentaRealPage
+              products={products}
+              realtimeOk={realtimeOk}
+              onSaleCompleted={() => {
+                loadPurchases()
+                onProductsChanged?.()
+              }}
             />
           }
         />

@@ -22,6 +22,7 @@ import {
 } from 'lucide-react'
 import { supabase, recordCompletedPurchase } from '../supabaseClient'
 import { ROLE, normalizeRole } from '../utils/roles'
+import { parseMagneticState } from '../utils/sensorAnalytics'
 import SplitFlapText from './SplitFlapText'
 import TiltedCard from './TiltedCard'
 import './SelfCheckout.css'
@@ -151,8 +152,12 @@ export default function SelfCheckout({ products, onStockUpdated, role, onShowTut
     }
 
     // 3. Sensor de Salida (Magnético / Proximidad)
-    if (
-      reading.sensor_type === 'magnetico' ||
+    if (reading.sensor_type === 'magnetico') {
+      if (parseMagneticState(reading).isOpen) {
+        setExitDetected(true)
+        playBeep(1200, 'sine', 0.3)
+      }
+    } else if (
       reading.sensor_type === 'proximidad' ||
       reading.sensor_type === 'exit'
     ) {

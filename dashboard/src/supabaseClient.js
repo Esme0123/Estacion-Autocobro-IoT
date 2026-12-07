@@ -82,9 +82,12 @@ export async function getProductsFromDB() {
 
     const normalized = data.map((p, idx) => ({
       ...p,
-      rfid_uid: p.barcode || `TAG_${p.id}`,
-      stock: DEFAULT_PRODUCTS[idx]?.stock ?? 20, // Stock manejado en cliente (no existe columna en tabla)
-      image_url: DEFAULT_PRODUCTS.find(dp => dp.barcode === p.barcode)?.image_url || '📦'
+      rfid_uid: p.rfid_uid || p.barcode || `TAG_${p.id}`,
+      stock: typeof p.stock === 'number' ? p.stock : (DEFAULT_PRODUCTS[idx]?.stock ?? 20),
+      image_url:
+        p.image_url ||
+        DEFAULT_PRODUCTS.find((dp) => dp.barcode === p.barcode)?.image_url ||
+        '📦'
     }))
     localStorage.setItem('local_products', JSON.stringify(normalized))
     return normalized
@@ -95,48 +98,110 @@ export async function getProductsFromDB() {
   }
 }
 
-export async function saveProductToDB(product) {
-  let savedProduct = { ...product }
-  
+export function normalizeRfidUid(uid) {
+  return String(uid || '').trim().toUpperCase()
+}
+
+export async function findDuplicateRfidProduct(rfidUid, excludeProductId = null, localProducts = []) {
+  const target = normalizeRfidUid(rfidUid)
+  if (!target) return null
+
+  const matchLocal = (localProducts || []).find((p) => {
+    if (excludeProductId != null && String(p.id) === String(excludeProductId)) return false
+    const pRfid = normalizeRfidUid(p.rfid_uid)
+    const pBarcode = normalizeRfidUid(p.barcode)
+    return (pRfid && pRfid === target) || (pBarcode && pBarcode === target)
+  })
+  if (matchLocal) return matchLocal
+
   try {
-    // Mapeo exacto de los campos de la tabla `products`
-    const payload = {
-      name: product.name,
-      barcode: product.barcode || product.rfid_uid,
-      rfid_uid: product.rfid_uid || product.barcode,
-      image_url: product.image_url || '📦',
-      price: parseFloat(product.price),
-      expected_weight_g: parseFloat(product.expected_weight_g || 0),
-      active: product.active ?? true,
-      description: product.description || ''
+    const { data, error } = await supabase.from('products').select('*')
+    if (!error && Array.isArray(data)) {
+      const matchRemote = data.find((p) => {
+        if (excludeProductId != null && String(p.id) === String(excludeProductId)) return false
+        const pRfid = normalizeRfidUid(p.rfid_uid)
+        const pBarcode = normalizeRfidUid(p.barcode)
+        return (pRfid && pRfid === target) || (pBarcode && pBarcode === target)
+      })
+      if (matchRemote) return matchRemote
+    }
+  } catch {}
+
+  return null
+}
+
+export async function saveProductToDB(product) {
+  const normalizedRfid = String(product.rfid_uid || '').trim()
+  const normalizedBarcode = String(product.barcode || '').trim() || normalizedRfid
+  let savedProduct = {
+    ...product,
+    barcode: normalizedBarcode,
+    rfid_uid: normalizedRfid || normalizedBarcode,
+    price: parseFloat(product.price),
+    expected_weight_g: parseFloat(product.expected_weight_g || 0),
+    active: product.active ?? true,
+    description: product.description || '',
+    image_url: product.image_url || '📦'
+  }
+
+  try {
+    // Mapeo completo de campos de la tabla `products`
+    const fullPayload = {
+      name: savedProduct.name,
+      barcode: savedProduct.barcode,
+      rfid_uid: savedProduct.rfid_uid,
+      image_url: savedProduct.image_url,
+      price: savedProduct.price,
+      expected_weight_g: savedProduct.expected_weight_g,
+      active: savedProduct.active,
+      description: savedProduct.description
     }
 
-    if (product.id && typeof product.id === 'number') {
-      const { data, error } = await supabase
-        .from('products')
-        .update(payload)
-        .eq('id', product.id)
-        .select()
-        .maybeSingle() // <-- .maybeSingle() previene el error PGRST116 / 406
+    // Fallback mínimo si la tabla remota no tiene columnas rfid_uid / image_url
+    const corePayload = {
+      name: savedProduct.name,
+      barcode: savedProduct.rfid_uid || savedProduct.barcode,
+      price: savedProduct.price,
+      expected_weight_g: savedProduct.expected_weight_g,
+      active: savedProduct.active,
+      description: savedProduct.description
+    }
 
-      if (!error && data) {
-        savedProduct = { ...savedProduct, ...data }
-      } else if (error) {
-        console.warn('Error al actualizar producto en Supabase:', error.message)
+    const executeWrite = async (payloadToUse) => {
+      if (product.id && typeof product.id === 'number') {
+        return supabase
+          .from('products')
+          .update(payloadToUse)
+          .eq('id', product.id)
+          .select()
+          .maybeSingle()
       }
-    } else {
-      const { data, error } = await supabase
+      return supabase
         .from('products')
-        .insert([payload])
+        .insert([payloadToUse])
         .select()
-        .maybeSingle() // <-- .maybeSingle() previene el error PGRST116 / 406
+        .maybeSingle()
+    }
 
-      if (!error && data) {
-        savedProduct = { ...savedProduct, ...data }
-      } else {
-        if (error) console.warn('Error al insertar producto en Supabase:', error.message)
-        savedProduct.id = Date.now()
+    let { data, error } = await executeWrite(fullPayload)
+
+    if (error && (error.code === 'PGRST204' || /column .* does not exist/i.test(error.message || ''))) {
+      console.warn('Reintentando guardado de producto con columnas base:', error.message)
+      const retry = await executeWrite(corePayload)
+      data = retry.data
+      error = retry.error
+    }
+
+    if (!error && data) {
+      savedProduct = {
+        ...savedProduct,
+        ...data,
+        rfid_uid: data.rfid_uid || savedProduct.rfid_uid,
+        image_url: data.image_url || savedProduct.image_url
       }
+    } else if (error) {
+      console.warn('Error al guardar producto en Supabase:', error.message)
+      if (!savedProduct.id) savedProduct.id = Date.now()
     }
   } catch (err) {
     console.warn('Error guardando en Supabase, guardando localmente:', err)
@@ -225,7 +290,11 @@ export async function recordCompletedPurchase({ items, total, paymentMethod, mea
         quantity: item.quantity,
         unit_price: parseFloat(item.price),
         subtotal: parseFloat((item.price * item.quantity).toFixed(2)),
-        measured_weight_g: parseFloat((item.expected_weight_g || 0) * item.quantity)
+        measured_weight_g: parseFloat(
+          item.measured_weight_g != null
+            ? item.measured_weight_g
+            : (item.expected_weight_g || 0) * item.quantity
+        )
       }))
 
       await supabase.from('purchase_items').insert(itemsPayload)
@@ -266,7 +335,10 @@ export async function recordCompletedPurchase({ items, total, paymentMethod, mea
       quantity: i.quantity,
       unit_price: i.price,
       subtotal: (i.price * i.quantity).toFixed(2),
-      measured_weight_g: (i.expected_weight_g || 0) * i.quantity
+      measured_weight_g:
+        i.measured_weight_g != null
+          ? parseFloat(i.measured_weight_g)
+          : (i.expected_weight_g || 0) * i.quantity
     }))
   }
 
@@ -300,6 +372,46 @@ export async function getSensorReadingsFromDB(limit = 20) {
     const local = localStorage.getItem('local_readings')
     return local ? JSON.parse(local) : []
   }
+}
+
+export async function getLatestSensorReadingsMap(types = ['rc522', 'hx711', 'magnetico', 'proximidad']) {
+  const latestMap = {}
+  await Promise.all(
+    types.map(async (sensorType) => {
+      try {
+        const { data, error } = await supabase
+          .from('sensor_readings')
+          .select('*')
+          .eq('sensor_type', sensorType)
+          .order('created_at', { ascending: false })
+          .limit(1)
+          .maybeSingle()
+
+        if (!error && data) {
+          latestMap[sensorType] = data
+        }
+      } catch {}
+    })
+  )
+  return latestMap
+}
+
+export async function getSensorReadingsSince(sinceIso, limit = 30) {
+  try {
+    let query = supabase
+      .from('sensor_readings')
+      .select('*')
+      .order('created_at', { ascending: true })
+      .limit(limit)
+
+    if (sinceIso) {
+      query = query.gt('created_at', sinceIso)
+    }
+
+    const { data, error } = await query
+    if (!error && Array.isArray(data)) return data
+  } catch {}
+  return []
 }
 
 export async function insertSensorReading({ sensor_type, numeric_value, rfid_uid, device_id = 1, metadata = {} }) {

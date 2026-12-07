@@ -3,6 +3,8 @@
 // Zona Horaria: America/La_Paz (UTC-4)
 // ============================================================================
 
+import { parseMagneticState } from './sensorAnalytics'
+
 export const TIMEZONE = 'America/La_Paz'
 export const TWENTY_FOUR_HOURS_MS = 24 * 60 * 60 * 1000
 
@@ -487,13 +489,7 @@ export function getSensorStatusInfo(device, latestReading) {
       readingDisplay = 'Evento de proximidad registrado'
     }
   } else if (sensorType === 'magnetico') {
-    const val = parseInt(latestReading.numeric_value, 10)
-    const st = String(latestReading.metadata?.state || latestReading.metadata?.estado || '').toLowerCase()
-    if (val === 1 || st === 'open' || st === 'abierta' || st === 'abierto') {
-      readingDisplay = 'Puerta abierta'
-    } else {
-      readingDisplay = 'Puerta cerrada'
-    }
+    readingDisplay = parseMagneticState(latestReading).label
   } else if (sensorType === 'rc522') {
     // Lector RFID: mostrar evento SIN exponer el rfid_uid
     readingDisplay = 'Lectura de tag RFID registrada'

@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, useCallback } from 'react'
+import { useState, useEffect, useMemo, useCallback, useRef } from 'react'
 import {
   Package,
   Plus,
@@ -20,7 +20,12 @@ import {
   Clock,
   Layers,
   ArrowUpDown,
-  Minus
+  Minus,
+  Radio,
+  Scale,
+  Lock,
+  Unlock,
+  AlertTriangle
 } from 'lucide-react'
 import GlassIcon from '../GlassIcon'
 import TiltGlare from '../TiltGlare'
@@ -28,7 +33,11 @@ import {
   supabase,
   saveProductToDB,
   deleteProductFromDB,
-  getPurchasesFromDB
+  getPurchasesFromDB,
+  findDuplicateRfidProduct,
+  normalizeRfidUid,
+  getLatestSensorReadingsMap,
+  getSensorReadingsSince
 } from '../../supabaseClient'
 import {
   TIMEZONE,
@@ -347,7 +356,48 @@ export default function ProductosPage({
     image_url: '📦'
   })
 
+  // Integración en vivo con sensores físicos (RC522 y Balanza HX711) dentro del modal
+  const [rfidListening, setRfidListening] = useState(false)
+  const [rfidManualMode, setRfidManualMode] = useState(false)
+  const [rfidCapturedLive, setRfidCapturedLive] = useState(false)
+  const [rfidConflictProduct, setRfidConflictProduct] = useState(null)
+  const [rfidErrorMsg, setRfidErrorMsg] = useState('')
+
+  const [scaleAvailable, setScaleAvailable] = useState(false)
+  const [liveScaleWeight, setLiveScaleWeight] = useState(null)
+  const [scaleAutoCapture, setScaleAutoCapture] = useState(true)
+  const [weightCapturedLive, setWeightCapturedLive] = useState(false)
+  const [weightManualMode, setWeightManualMode] = useState(false)
+  const [scaleErrorMsg, setScaleErrorMsg] = useState('')
+  const [formSubmitError, setFormSubmitError] = useState('')
+  const [isSavingProduct, setIsSavingProduct] = useState(false)
+
+  const rfidListenSinceRef = useRef(0)
+  const scaleListenSinceRef = useRef(0)
+  const lastPollIsoRef = useRef(null)
+  const seenReadingIdsRef = useRef(new Set())
+
+  const validateRfidUniqueness = useCallback(
+    (uid, currentEditId) => {
+      const target = normalizeRfidUid(uid)
+      if (!target) {
+        setRfidConflictProduct(null)
+        return null
+      }
+      const conflict = products.find((p) => {
+        if (currentEditId != null && String(p.id) === String(currentEditId)) return false
+        const pRfid = normalizeRfidUid(p.rfid_uid)
+        const pBarcode = normalizeRfidUid(p.barcode)
+        return (pRfid && pRfid === target) || (pBarcode && pBarcode === target)
+      })
+      setRfidConflictProduct(conflict || null)
+      return conflict || null
+    },
+    [products]
+  )
+
   function openCreateModal() {
+    const now = Date.now()
     setEditingProduct(null)
     setFormData({
       name: '',
@@ -359,10 +409,25 @@ export default function ProductosPage({
       description: '',
       image_url: '📦'
     })
+    setRfidListening(true)
+    setRfidManualMode(false)
+    setRfidCapturedLive(false)
+    setRfidConflictProduct(null)
+    setRfidErrorMsg('')
+    setScaleAutoCapture(true)
+    setWeightCapturedLive(false)
+    setWeightManualMode(false)
+    setScaleErrorMsg('')
+    setFormSubmitError('')
+    rfidListenSinceRef.current = now
+    scaleListenSinceRef.current = now
+    lastPollIsoRef.current = new Date(now).toISOString()
+    seenReadingIdsRef.current = new Set()
     setIsModalOpen(true)
   }
 
   function openEditModal(prod) {
+    const now = Date.now()
     setEditingProduct(prod)
     setFormData({
       name: prod.name,
@@ -374,25 +439,218 @@ export default function ProductosPage({
       description: prod.description || '',
       image_url: prod.image_url || '📦'
     })
+    setRfidListening(false)
+    setRfidManualMode(false)
+    setRfidCapturedLive(false)
+    setRfidConflictProduct(null)
+    setRfidErrorMsg('')
+    setScaleAutoCapture(true)
+    setWeightCapturedLive(false)
+    setWeightManualMode(false)
+    setScaleErrorMsg('')
+    setFormSubmitError('')
+    rfidListenSinceRef.current = now
+    scaleListenSinceRef.current = now
+    lastPollIsoRef.current = new Date(now).toISOString()
+    seenReadingIdsRef.current = new Set()
     setIsModalOpen(true)
   }
 
+  function startRfidScan() {
+    const now = Date.now()
+    rfidListenSinceRef.current = now
+    setRfidListening(true)
+    setRfidManualMode(false)
+    setRfidCapturedLive(false)
+    setRfidErrorMsg('')
+    setFormSubmitError('')
+  }
+
+  function startScaleRecapture() {
+    const now = Date.now()
+    scaleListenSinceRef.current = now
+    setScaleAutoCapture(true)
+    setWeightManualMode(false)
+    setWeightCapturedLive(false)
+    setScaleErrorMsg('')
+    if (liveScaleWeight != null && liveScaleWeight > 0) {
+      setFormData((prev) => ({
+        ...prev,
+        expected_weight_g: Number(liveScaleWeight).toFixed(1)
+      }))
+      setWeightCapturedLive(true)
+    }
+  }
+
+  // Escucha en vivo (Supabase Realtime + polling de respaldo) para RC522 y Balanza HX711 cuando el modal está abierto
+  useEffect(() => {
+    if (!isModalOpen) return undefined
+
+    let cancelled = false
+
+    const handleIncomingModalReading = (reading, isInitialSnapshot = false) => {
+      if (!reading) return
+      const readingKey = reading.id != null ? `id:${reading.id}` : `${reading.sensor_type}:${reading.created_at}:${reading.numeric_value}:${reading.rfid_uid}`
+      if (!isInitialSnapshot && seenReadingIdsRef.current.has(readingKey)) return
+      seenReadingIdsRef.current.add(readingKey)
+
+      const type = String(reading.sensor_type || '').trim().toLowerCase()
+      const createdMs = reading.created_at ? new Date(reading.created_at).getTime() : Date.now()
+
+      // 1. Balanza HX711
+      if (type === 'hx711' || type === 'weight') {
+        const val = parseFloat(reading.numeric_value)
+        if (!Number.isFinite(val)) {
+          setScaleErrorMsg('Error de lectura en la balanza HX711 (valor inválido).')
+          return
+        }
+        if (val < -5) {
+          setScaleErrorMsg(`Lectura negativa detectada (${val.toFixed(1)} g). Verifique la tara de la balanza.`)
+          return
+        }
+
+        setScaleErrorMsg('')
+        const normalizedWeight = Math.max(0, Number(val.toFixed(1)))
+        const isRecent = !isInitialSnapshot || Date.now() - createdMs <= 5 * 60 * 1000
+        if (isRecent) {
+          setScaleAvailable(true)
+          setLiveScaleWeight(normalizedWeight)
+        }
+
+        // Auto-capturar peso de referencia cuando llega una lectura positiva nueva (no sobrescribir con 0 g al retirar)
+        const isNewScaleEvent = !isInitialSnapshot && createdMs >= scaleListenSinceRef.current - 1500
+        if (
+          scaleAutoCapture &&
+          !weightManualMode &&
+          normalizedWeight >= 2 &&
+          (isNewScaleEvent || (!editingProduct && isRecent && normalizedWeight >= 2))
+        ) {
+          setFormData((prev) => ({
+            ...prev,
+            expected_weight_g: normalizedWeight.toFixed(1)
+          }))
+          setWeightCapturedLive(true)
+        }
+      }
+
+      // 2. Lector RFID RC522 (solo lecturas nuevas desde que se abrió el modal o se pulsó escanear)
+      if (type === 'rc522' && !isInitialSnapshot && rfidListening) {
+        if (createdMs < rfidListenSinceRef.current - 1500) return
+        const uid = String(reading.rfid_uid || '').trim()
+        if (!uid) {
+          setRfidErrorMsg('El lector RC522 envió una lectura sin UID válido. Acerque nuevamente la tarjeta.')
+          return
+        }
+
+        setRfidErrorMsg('')
+        setFormData((prev) => ({ ...prev, rfid_uid: uid }))
+        const conflict = validateRfidUniqueness(uid, editingProduct?.id)
+        if (conflict) {
+          setRfidCapturedLive(false)
+        } else {
+          setRfidCapturedLive(true)
+          setRfidListening(false)
+        }
+      }
+    }
+
+    // Consultar último estado conocido de balanza al abrir el modal
+    ;(async () => {
+      const latestMap = await getLatestSensorReadingsMap(['hx711'])
+      if (cancelled) return
+      if (latestMap.hx711) {
+        handleIncomingModalReading(latestMap.hx711, true)
+      }
+    })()
+
+    // Suscripción Realtime a Supabase
+    const channel = supabase
+      .channel(`productos-modal-sensors-${Date.now()}`)
+      .on(
+        'postgres_changes',
+        { event: 'INSERT', schema: 'public', table: 'sensor_readings' },
+        (payload) => {
+          if (cancelled || !payload?.new) return
+          if (payload.new.created_at) {
+            lastPollIsoRef.current = payload.new.created_at
+          }
+          handleIncomingModalReading(payload.new, false)
+        }
+      )
+      .subscribe()
+
+    // Polling de respaldo cada 1.5s para garantizar captura en Vercel/Supabase
+    const pollTimer = setInterval(async () => {
+      if (cancelled) return
+      const rows = await getSensorReadingsSince(lastPollIsoRef.current, 15)
+      if (cancelled || rows.length === 0) return
+      rows.forEach((row) => {
+        if (row.created_at && (!lastPollIsoRef.current || row.created_at > lastPollIsoRef.current)) {
+          lastPollIsoRef.current = row.created_at
+        }
+        handleIncomingModalReading(row, false)
+      })
+    }, 1500)
+
+    return () => {
+      cancelled = true
+      clearInterval(pollTimer)
+      supabase.removeChannel(channel)
+    }
+  }, [
+    isModalOpen,
+    rfidListening,
+    scaleAutoCapture,
+    weightManualMode,
+    editingProduct,
+    validateRfidUniqueness
+  ])
+
   async function handleSubmitProduct(e) {
     e.preventDefault()
-    const payload = {
-      ...(editingProduct?.id ? { id: editingProduct.id } : {}),
-      name: formData.name,
-      barcode: formData.barcode,
-      rfid_uid: formData.rfid_uid || formData.barcode,
-      price: parseFloat(formData.price),
-      expected_weight_g: parseFloat(formData.expected_weight_g),
-      active: formData.active,
-      description: formData.description,
-      image_url: formData.image_url || '📦'
+    setFormSubmitError('')
+
+    const cleanedRfid = String(formData.rfid_uid || '').trim()
+    if (!cleanedRfid) {
+      setFormSubmitError('Debe acercar una tarjeta RFID al lector RC522 para asociar el UID del producto.')
+      return
     }
-    await saveProductToDB(payload)
-    setIsModalOpen(false)
-    onProductsChanged?.()
+
+    const parsedWeight = parseFloat(formData.expected_weight_g)
+    if (!Number.isFinite(parsedWeight) || parsedWeight <= 0) {
+      setFormSubmitError('Debe colocar el producto en la balanza para registrar una masa de referencia válida (> 0 g).')
+      return
+    }
+
+    setIsSavingProduct(true)
+    try {
+      // Validación estricta (local + Supabase) de que la etiqueta RFID no esté registrada en otro producto
+      const duplicate = await findDuplicateRfidProduct(cleanedRfid, editingProduct?.id, products)
+      if (duplicate) {
+        setRfidConflictProduct(duplicate)
+        setFormSubmitError(
+          `La etiqueta RFID "${cleanedRfid}" ya está registrada en el producto "${duplicate.name}" (#${duplicate.id}). Utilice otra tarjeta.`
+        )
+        return
+      }
+
+      const payload = {
+        ...(editingProduct?.id ? { id: editingProduct.id } : {}),
+        name: formData.name.trim(),
+        barcode: String(formData.barcode || '').trim() || cleanedRfid,
+        rfid_uid: cleanedRfid,
+        price: parseFloat(formData.price),
+        expected_weight_g: parsedWeight,
+        active: formData.active,
+        description: formData.description,
+        image_url: formData.image_url || '📦'
+      }
+      await saveProductToDB(payload)
+      setIsModalOpen(false)
+      onProductsChanged?.()
+    } finally {
+      setIsSavingProduct(false)
+    }
   }
 
   async function handleDeleteProduct(id) {
@@ -1184,14 +1442,40 @@ export default function ProductosPage({
       })()}
 
       {/* =========================================================
-          6. MODAL CRUD: CREAR / EDITAR PRODUCTO (SIN STOCK)
+          6. MODAL CRUD: CREAR / EDITAR PRODUCTO (CON SENSORES RC522 Y HX711)
          ========================================================= */}
       {isModalOpen && (
         <div className="modal-overlay">
-          <div className="modal-content" style={{ maxWidth: 540 }}>
-            <h2 style={{ fontSize: 20, fontWeight: 800, marginBottom: 14 }}>
+          <div className="modal-content" style={{ maxWidth: 600, maxHeight: '92vh', overflowY: 'auto' }}>
+            <h2 style={{ fontSize: 20, fontWeight: 800, marginBottom: 6 }}>
               {editingProduct ? 'Editar Producto' : 'Nuevo Producto en Catálogo'}
             </h2>
+            <p style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 14 }}>
+              El <strong>Tag RFID (RC522)</strong> y la <strong>Masa Esperada (HX711)</strong> se capturan
+              automáticamente desde los sensores físicos conectados a Supabase.
+            </p>
+
+            {formSubmitError && (
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'flex-start',
+                  gap: 8,
+                  padding: '10px 12px',
+                  marginBottom: 14,
+                  borderRadius: 10,
+                  border: '1.5px solid var(--coral)',
+                  background: 'var(--coral-light)',
+                  color: 'var(--coral-dark)',
+                  fontSize: 12,
+                  fontWeight: 700
+                }}
+              >
+                <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: 1 }} />
+                <span>{formSubmitError}</span>
+              </div>
+            )}
+
             <form onSubmit={handleSubmitProduct}>
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 3fr', gap: 10, marginBottom: 14 }}>
                 <div className="field" style={{ margin: 0 }}>
@@ -1211,36 +1495,23 @@ export default function ProductosPage({
                     required
                     value={formData.name}
                     onChange={(e) => setFormData({ ...formData, name: e.target.value })}
-                    placeholder="Ej. Leche Entera 1 Litro"
+                    placeholder="Ej. Azúcar 1 kg"
                   />
                 </div>
               </div>
 
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-                <div className="field">
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginBottom: 14 }}>
+                <div className="field" style={{ margin: 0 }}>
                   <label>Código de Barras *</label>
                   <input
                     type="text"
                     required
                     value={formData.barcode}
                     onChange={(e) => setFormData({ ...formData, barcode: e.target.value })}
-                    placeholder="7771234001"
+                    placeholder="100002"
                   />
                 </div>
-                <div className="field">
-                  <label>Tag RFID (RC522) *</label>
-                  <input
-                    type="text"
-                    required
-                    value={formData.rfid_uid}
-                    onChange={(e) => setFormData({ ...formData, rfid_uid: e.target.value })}
-                    placeholder="TAG_LECHE_1L"
-                  />
-                </div>
-              </div>
-
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-                <div className="field">
+                <div className="field" style={{ margin: 0 }}>
                   <label>Precio (Bs.) *</label>
                   <input
                     type="number"
@@ -1249,20 +1520,201 @@ export default function ProductosPage({
                     required
                     value={formData.price}
                     onChange={(e) => setFormData({ ...formData, price: e.target.value })}
-                    placeholder="7.50"
+                    placeholder="7.00"
                   />
                 </div>
-                <div className="field">
-                  <label>Masa Esperada (g) *</label>
-                  <input
-                    type="number"
-                    step="0.1"
-                    min="0"
-                    required
-                    value={formData.expected_weight_g}
-                    onChange={(e) => setFormData({ ...formData, expected_weight_g: e.target.value })}
-                    placeholder="1025.0"
-                  />
+              </div>
+
+              {/* CAPTURA AUTOMÁTICA TAG RFID (RC522) */}
+              <div
+                style={{
+                  border: `1.5px solid ${rfidConflictProduct || rfidErrorMsg ? 'var(--coral)' : rfidCapturedLive ? '#68d3b5' : 'var(--peach)'}`,
+                  background: rfidConflictProduct || rfidErrorMsg
+                    ? 'var(--coral-light)'
+                    : rfidCapturedLive
+                      ? 'var(--mint-light)'
+                      : 'var(--cream-light)',
+                  borderRadius: 12,
+                  padding: 12,
+                  marginBottom: 14
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap', marginBottom: 8 }}>
+                  <label style={{ margin: 0, display: 'flex', alignItems: 'center', gap: 6, fontWeight: 800, fontSize: 12, color: 'var(--ink)' }}>
+                    <Radio size={15} color={rfidListening ? 'var(--coral-dark)' : 'var(--mint-dark)'} />
+                    Tag RFID (RC522) *
+                  </label>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      onClick={startRfidScan}
+                      style={{ padding: '4px 10px', fontSize: 11 }}
+                    >
+                      <RefreshCw size={12} className={rfidListening ? 'spin-icon' : ''} />
+                      <span>{rfidListening ? 'Escuchando RC522...' : 'Escanear con RC522'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      onClick={() => {
+                        setRfidManualMode((m) => !m)
+                        if (!rfidManualMode) setRfidListening(false)
+                      }}
+                      style={{ padding: '4px 8px', fontSize: 11 }}
+                      title="Usar solo si el lector RFID físico no está disponible"
+                    >
+                      {rfidManualMode ? 'Usar sensor' : 'Manual'}
+                    </button>
+                  </div>
+                </div>
+
+                <input
+                  type="text"
+                  required
+                  readOnly={!rfidManualMode}
+                  value={formData.rfid_uid}
+                  onChange={(e) => {
+                    const val = e.target.value
+                    setFormData({ ...formData, rfid_uid: val })
+                    setRfidCapturedLive(false)
+                    validateRfidUniqueness(val, editingProduct?.id)
+                  }}
+                  placeholder={
+                    rfidListening
+                      ? 'Acerque la tarjeta o etiqueta RFID al lector RC522...'
+                      : 'UID capturado del lector RC522'
+                  }
+                  style={{
+                    background: rfidManualMode ? '#ffffff' : '#fffdf9',
+                    fontFamily: 'monospace',
+                    fontWeight: 700,
+                    cursor: rfidManualMode ? 'text' : 'default'
+                  }}
+                />
+
+                <div style={{ marginTop: 6, fontSize: 11, fontWeight: 600 }}>
+                  {rfidConflictProduct ? (
+                    <span style={{ color: 'var(--coral-dark)', display: 'flex', alignItems: 'center', gap: 5 }}>
+                      <AlertTriangle size={13} />
+                      Etiqueta duplicada: ya pertenece a &ldquo;{rfidConflictProduct.name}&rdquo; (#{rfidConflictProduct.id}). Acerque otra tarjeta.
+                    </span>
+                  ) : rfidErrorMsg ? (
+                    <span style={{ color: 'var(--coral-dark)' }}>⚠️ {rfidErrorMsg}</span>
+                  ) : rfidCapturedLive ? (
+                    <span style={{ color: 'var(--mint-dark)', display: 'flex', alignItems: 'center', gap: 5 }}>
+                      <CheckCircle size={13} />
+                      UID capturado automáticamente desde RC522 y validado como único.
+                    </span>
+                  ) : rfidListening ? (
+                    <span style={{ color: '#925d10' }}>
+                      📡 Esperando lectura física: acerque la tarjeta o etiqueta RFID al lector RC522...
+                    </span>
+                  ) : (
+                    <span style={{ color: 'var(--muted)' }}>
+                      Pulse &ldquo;Escanear con RC522&rdquo; para asociar o actualizar el tag RFID mediante el lector físico.
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              {/* CAPTURA AUTOMÁTICA MASA / PESO DESDE BALANZA HX711 */}
+              <div
+                style={{
+                  border: `1.5px solid ${scaleErrorMsg ? 'var(--coral)' : weightCapturedLive ? '#68d3b5' : 'var(--peach)'}`,
+                  background: scaleErrorMsg
+                    ? 'var(--coral-light)'
+                    : weightCapturedLive
+                      ? 'var(--mint-light)'
+                      : 'var(--peach-light)',
+                  borderRadius: 12,
+                  padding: 12,
+                  marginBottom: 14
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap', marginBottom: 8 }}>
+                  <label style={{ margin: 0, display: 'flex', alignItems: 'center', gap: 6, fontWeight: 800, fontSize: 12, color: 'var(--ink)' }}>
+                    <Scale size={15} color="var(--coral-dark)" />
+                    Masa Esperada (g) — Balanza HX711 *
+                  </label>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                    <span
+                      style={{
+                        fontSize: 10.5,
+                        fontWeight: 800,
+                        padding: '3px 8px',
+                        borderRadius: 999,
+                        background: scaleAvailable ? '#d7f5ec' : '#fffdf9',
+                        color: scaleAvailable ? 'var(--mint-dark)' : '#925d10',
+                        border: `1px solid ${scaleAvailable ? '#68d3b5' : 'var(--peach)'}`
+                      }}
+                    >
+                      {scaleAvailable
+                        ? `● Balanza en vivo: ${liveScaleWeight != null ? liveScaleWeight.toFixed(1) : '0.0'} g`
+                        : '○ Esperando señal de balanza'}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      onClick={() => setScaleAutoCapture((prev) => !prev)}
+                      style={{ padding: '4px 8px', fontSize: 11 }}
+                      title={scaleAutoCapture ? 'Congelar el peso capturado' : 'Activar captura automática'}
+                    >
+                      {scaleAutoCapture ? <Unlock size={12} /> : <Lock size={12} />}
+                      <span>{scaleAutoCapture ? 'Fijar peso' : 'Auto-captura'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      onClick={startScaleRecapture}
+                      style={{ padding: '4px 8px', fontSize: 11 }}
+                    >
+                      <RefreshCw size={12} />
+                      <span>Leer balanza</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      onClick={() => setWeightManualMode((m) => !m)}
+                      style={{ padding: '4px 8px', fontSize: 11 }}
+                      title="Permitir edición manual solo si la balanza no está disponible"
+                    >
+                      {weightManualMode ? 'Usar balanza' : 'Manual'}
+                    </button>
+                  </div>
+                </div>
+
+                <input
+                  type="number"
+                  step="0.1"
+                  min="0.1"
+                  required
+                  readOnly={scaleAvailable && !weightManualMode}
+                  value={formData.expected_weight_g}
+                  onChange={(e) => {
+                    setFormData({ ...formData, expected_weight_g: e.target.value })
+                    setWeightCapturedLive(false)
+                  }}
+                  placeholder="Coloque el producto sobre la balanza..."
+                  style={{
+                    background: scaleAvailable && !weightManualMode ? '#fffdf9' : '#ffffff',
+                    fontWeight: 800
+                  }}
+                />
+
+                <div style={{ marginTop: 6, fontSize: 11, fontWeight: 600 }}>
+                  {scaleErrorMsg ? (
+                    <span style={{ color: 'var(--coral-dark)' }}>⚠️ {scaleErrorMsg}</span>
+                  ) : weightCapturedLive ? (
+                    <span style={{ color: 'var(--mint-dark)', display: 'flex', alignItems: 'center', gap: 5 }}>
+                      <CheckCircle size={13} />
+                      Peso de referencia capturado desde balanza HX711 ({formData.expected_weight_g} g). Al retirar el producto se conservará este valor.
+                    </span>
+                  ) : (
+                    <span style={{ color: '#8a4f2d' }}>
+                      ⚖️ Coloque el producto sobre la balanza física para detectar y guardar su peso automáticamente.
+                    </span>
+                  )}
                 </div>
               </div>
 
@@ -1293,8 +1745,17 @@ export default function ProductosPage({
                 <button type="button" className="btn-ghost" onClick={() => setIsModalOpen(false)}>
                   Cancelar
                 </button>
-                <button type="submit" className="btn-primary" style={{ width: 'auto', padding: '10px 24px' }}>
-                  {editingProduct ? 'Guardar Cambios' : 'Crear Producto'}
+                <button
+                  type="submit"
+                  className="btn-primary"
+                  disabled={isSavingProduct || Boolean(rfidConflictProduct)}
+                  style={{ width: 'auto', padding: '10px 24px', opacity: isSavingProduct || rfidConflictProduct ? 0.6 : 1 }}
+                >
+                  {isSavingProduct
+                    ? 'Validando y guardando...'
+                    : editingProduct
+                      ? 'Guardar Cambios'
+                      : 'Crear Producto'}
                 </button>
               </div>
             </form>

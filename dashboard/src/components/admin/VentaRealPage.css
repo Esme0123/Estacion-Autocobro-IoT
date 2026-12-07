@@ -1,0 +1,630 @@
+/* ==========================================================================
+   MÓDULO VENTA REAL - EJECUCIÓN CON SENSORES FÍSICOS IOT
+   Paleta pastel oficial: Coral #de7272, Peach #ffca88, Cream #fff6a9, Mint #b4e4d6
+   ========================================================================== */
+
+.venta-real-page {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.vr-header-bar {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding: 20px 24px;
+  border-radius: 20px;
+  border: 2px solid #ffe0c7;
+  background: linear-gradient(120deg, #fffbe0 0%, #fff1dc 52%, #e6faf4 100%);
+  box-shadow: var(--shadow-sm);
+}
+
+.vr-header-title {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  min-width: 0;
+}
+
+.vr-header-title h1 {
+  margin: 0;
+  font-size: 24px;
+  font-weight: 800;
+  color: #3b2829;
+}
+
+.vr-header-title p {
+  margin: 4px 0 0;
+  font-size: 13px;
+  color: #6b4b45;
+  max-width: 640px;
+}
+
+.vr-header-controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.vr-config-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1.5px solid #ffca88;
+  background: #fffdf9;
+  font-size: 12px;
+  font-weight: 700;
+  color: #6b4b45;
+}
+
+.vr-config-pill input[type='number'] {
+  width: 58px;
+  padding: 3px 6px;
+  border-radius: 6px;
+  border: 1px solid #ffca88;
+  background: #fff;
+  font-size: 12px;
+  font-weight: 800;
+  color: #3b2829;
+  text-align: center;
+}
+
+.vr-polarity-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 12px;
+  border-radius: 999px;
+  border: 1.5px solid #b4e4d6;
+  background: #e9fbf5;
+  color: #175c4a;
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 800;
+  cursor: pointer;
+  transition: var(--transition);
+}
+
+.vr-polarity-btn:hover {
+  border-color: var(--coral);
+  background: #fff5f5;
+  color: var(--coral-dark);
+}
+
+/* Live physical sensors strip */
+.vr-sensors-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.vr-sensor-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px 16px;
+  border-radius: 16px;
+  border: 1.5px solid #ffe0c7;
+  background: #ffffff;
+  box-shadow: var(--shadow-sm);
+}
+
+.vr-sensor-tile.tone-ok {
+  border-color: #7ed6be;
+  background: linear-gradient(180deg, #ffffff, #f2fcf9);
+}
+
+.vr-sensor-tile.tone-alert {
+  border-color: var(--coral);
+  background: linear-gradient(180deg, #ffffff, #fff2f2);
+}
+
+.vr-sensor-tile-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #8a6b63;
+}
+
+.vr-sensor-tile-value {
+  font-size: 16px;
+  font-weight: 800;
+  color: #3b2829;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vr-sensor-tile-sub {
+  font-size: 11px;
+  color: var(--muted);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.vr-live-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 800;
+}
+
+.vr-live-badge.on {
+  background: #d7f5ec;
+  color: #175c4a;
+}
+
+.vr-live-badge.warn {
+  background: #ffe4e4;
+  color: var(--coral-dark);
+}
+
+.vr-live-badge.wait {
+  background: #fff6a9;
+  color: #7c5209;
+}
+
+/* Scenario selector cards */
+.vr-scenarios-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.vr-scenario-tab {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 16px;
+  border-radius: 16px;
+  border: 2px solid #ffe0c7;
+  background: #ffffff;
+  text-align: left;
+  cursor: pointer;
+  font-family: inherit;
+  transition: var(--transition);
+}
+
+.vr-scenario-tab:hover {
+  transform: translateY(-2px);
+  border-color: #ffca88;
+  box-shadow: var(--shadow-md);
+}
+
+.vr-scenario-tab.active {
+  border-color: var(--coral);
+  background: linear-gradient(135deg, #fffdf8 0%, #fff4e6 60%, #ffeaea 100%);
+  box-shadow: 0 12px 24px -14px rgba(222, 114, 114, 0.5);
+}
+
+.vr-scenario-tab.active.danger-tab {
+  border-color: var(--coral-dark);
+  background: linear-gradient(135deg, #fff8f8, #ffe4e4);
+}
+
+.vr-scenario-tab-copy h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 800;
+  color: #3b2829;
+}
+
+.vr-scenario-tab-copy p {
+  margin: 4px 0 0;
+  font-size: 12px;
+  line-height: 1.4;
+  color: #6b4b45;
+}
+
+/* Main workspace grid */
+.vr-workspace-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.55fr) minmax(300px, 1fr);
+  gap: 20px;
+  align-items: start;
+}
+
+.vr-card {
+  padding: 20px 22px;
+  border-radius: 20px;
+  border: 2px solid #ffe0c7;
+  background: #ffffff;
+  box-shadow: var(--shadow-sm);
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.vr-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding-bottom: 12px;
+  border-bottom: 1.5px dashed #ffe0c7;
+}
+
+.vr-card-head h2 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 800;
+  color: #3b2829;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* Stepper */
+.vr-stepper {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.vr-step-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 11px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 800;
+  border: 1.5px solid #e2e8f0;
+  background: #f8fafc;
+  color: var(--muted);
+}
+
+.vr-step-pill.active {
+  border-color: var(--coral);
+  background: #ffe9e9;
+  color: var(--coral-dark);
+}
+
+.vr-step-pill.done {
+  border-color: #68d3b5;
+  background: #d7f5ec;
+  color: #175c4a;
+}
+
+.vr-step-pill.alert {
+  border-color: var(--coral-dark);
+  background: #ffd6d6;
+  color: #8f1d1d;
+}
+
+/* Status Banner */
+.vr-stage-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 14px 16px;
+  border-radius: 14px;
+  border: 2px solid #ffca88;
+  background: #fffbe0;
+  color: #6b4b00;
+}
+
+.vr-stage-banner.mint {
+  border-color: #68d3b5;
+  background: #e6faf4;
+  color: #175c4a;
+}
+
+.vr-stage-banner.coral {
+  border-color: var(--coral);
+  background: #ffe6e6;
+  color: #9e2a2a;
+}
+
+.vr-stage-banner.critical {
+  border-color: #c93b3b;
+  background: linear-gradient(135deg, #ffe0e0, #ffc8c8);
+  color: #7d1515;
+  animation: vrAlertPulse 1.5s ease-in-out infinite;
+}
+
+.vr-stage-banner strong {
+  display: block;
+  font-size: 14px;
+  margin-bottom: 3px;
+}
+
+.vr-stage-banner p {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+/* Product selection grid */
+.vr-select-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px;
+}
+
+.vr-product-box {
+  padding: 14px;
+  border-radius: 14px;
+  border: 1.5px solid #ffe0c7;
+  background: #fffdf9;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.vr-product-box.verified {
+  border-color: #68d3b5;
+  background: #f2fcf9;
+}
+
+.vr-product-box label {
+  font-size: 11px;
+  font-weight: 800;
+  text-transform: uppercase;
+  color: #8a6b63;
+}
+
+.vr-product-box select {
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1.5px solid #ffca88;
+  background: #ffffff;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 700;
+  color: #3b2829;
+}
+
+.vr-meta-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 11.5px;
+  color: #6b4b45;
+}
+
+.vr-meta-chip {
+  padding: 3px 8px;
+  border-radius: 8px;
+  background: #fff3e0;
+  font-weight: 700;
+}
+
+/* Weight comparison box */
+.vr-weight-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.vr-weight-cell {
+  padding: 12px;
+  border-radius: 12px;
+  border: 1.5px solid #ffe0c7;
+  background: #fffdf9;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.vr-weight-cell span {
+  font-size: 10.5px;
+  font-weight: 800;
+  text-transform: uppercase;
+  color: #8a6b63;
+}
+
+.vr-weight-cell strong {
+  font-size: 18px;
+  font-weight: 800;
+  color: #3b2829;
+}
+
+/* Payment box */
+.vr-payment-methods {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.vr-pay-method-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  padding: 11px 10px;
+  border-radius: 12px;
+  border: 2px solid #ffe0c7;
+  background: #fffdf9;
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 800;
+  color: #6b4b45;
+  cursor: pointer;
+  transition: var(--transition);
+}
+
+.vr-pay-method-btn.selected {
+  border-color: var(--coral);
+  background: #ffe9e9;
+  color: var(--coral-dark);
+}
+
+/* Door cycle tracker */
+.vr-door-cycle {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.vr-door-step {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 14px;
+  border: 1.5px solid #ffe0c7;
+  background: #fffdf9;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #6b4b45;
+}
+
+.vr-door-step.done {
+  border-color: #68d3b5;
+  background: #e6faf4;
+  color: #175c4a;
+}
+
+.vr-door-step.active {
+  border-color: var(--coral);
+  background: #fff3e6;
+  color: #8a4f2d;
+}
+
+/* Unpaid items / theft monitor */
+.vr-unpaid-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.vr-unpaid-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1.5px solid #f3b5b5;
+  background: #fff7f7;
+  font-size: 12.5px;
+}
+
+/* Right column: Camera + Event Log */
+.vr-side-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.vr-camera-frame {
+  padding: 6px;
+  border-radius: 14px;
+  border: 1.5px solid #b4e4d6;
+  background: #f2fcf9;
+}
+
+.vr-camera-frame img {
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  max-height: 220px;
+  object-fit: cover;
+  border-radius: 10px;
+  background: #10201c;
+}
+
+.vr-camera-placeholder {
+  min-height: 130px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 14px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.vr-log-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 280px;
+  overflow-y: auto;
+}
+
+.vr-log-item {
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid #ffe0c7;
+  background: #fffdf9;
+  font-size: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.vr-log-item.tone-ok {
+  border-color: #b4e4d6;
+  background: #f4fdfa;
+}
+
+.vr-log-item.tone-error {
+  border-color: #f3b5b5;
+  background: #fff5f5;
+  color: #9e2a2a;
+}
+
+.vr-log-time {
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--muted);
+}
+
+.vr-actions-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+@keyframes vrAlertPulse {
+  0%, 100% {
+    box-shadow: 0 0 0 0 rgba(201, 59, 59, 0.45);
+  }
+  50% {
+    box-shadow: 0 0 0 8px rgba(201, 59, 59, 0.1);
+  }
+}
+
+@media (max-width: 1120px) {
+  .vr-sensors-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .vr-scenarios-tabs,
+  .vr-workspace-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 640px) {
+  .vr-sensors-strip,
+  .vr-weight-grid,
+  .vr-payment-methods,
+  .vr-door-cycle {
+    grid-template-columns: 1fr;
+  }
+}

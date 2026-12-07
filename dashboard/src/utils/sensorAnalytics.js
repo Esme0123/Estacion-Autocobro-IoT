@@ -462,17 +462,67 @@ export function buildProximityHourlyBars(readings) {
 // ----------------------------------------------------------------------------
 // C. SENSOR MAGNÉTICO (PUERTA) - CÁLCULOS Y GRÁFICOS
 // ----------------------------------------------------------------------------
-export function parseMagneticState(reading) {
-  if (!reading) return { isOpen: false, label: 'Puerta cerrada' }
+const MAGNETIC_OPEN_VALUE_KEY = 'magnetic_sensor_open_value'
 
-  const num = parseInt(reading.numeric_value, 10)
-  const st = String(reading.state || reading.metadata?.state || reading.metadata?.estado || '').toLowerCase()
+/**
+ * Devuelve qué valor numérico (1 ó 0) representa "Puerta abierta" según el sensor físico.
+ * Por defecto: 1 = Puerta abierta, 0 = Puerta cerrada (típico en MC-38 con INPUT_PULLUP en ESP32).
+ */
+export function getMagneticOpenValue() {
+  try {
+    const saved = localStorage.getItem(MAGNETIC_OPEN_VALUE_KEY)
+    if (saved === '0') return 0
+    if (saved === '1') return 1
+  } catch {}
+  return 1
+}
 
-  if (num === 1 || st === 'open' || st === 'abierta' || st === 'abierto') {
-    return { isOpen: true, label: 'Puerta abierta' }
+export function setMagneticOpenValue(value) {
+  const normalized = Number(value) === 0 ? 0 : 1
+  try {
+    localStorage.setItem(MAGNETIC_OPEN_VALUE_KEY, String(normalized))
+  } catch {}
+  return normalized
+}
+
+export function parseMagneticState(reading, openValueOverride = null) {
+  const openValue =
+    openValueOverride === 0 || openValueOverride === 1
+      ? openValueOverride
+      : getMagneticOpenValue()
+
+  if (!reading) {
+    return { isOpen: false, label: 'Puerta cerrada', rawValue: null, openValue }
   }
 
-  return { isOpen: false, label: 'Puerta cerrada' }
+  const num = Number(reading.numeric_value)
+  const hasNum = Number.isFinite(num)
+  const rawInt = hasNum ? Math.round(num) : null
+  const st = String(
+    reading.state || reading.metadata?.state || reading.metadata?.estado || ''
+  )
+    .trim()
+    .toLowerCase()
+
+  // Si el firmware envió un estado textual explícito, respetarlo primero.
+  if (st === 'closed' || st === 'close' || st === 'cerrada' || st === 'cerrado') {
+    return { isOpen: false, label: 'Puerta cerrada', rawValue: rawInt, openValue }
+  }
+  if (st === 'open' || st === 'abierta' || st === 'abierto') {
+    return { isOpen: true, label: 'Puerta abierta', rawValue: rawInt, openValue }
+  }
+
+  if (rawInt !== null) {
+    const isOpen = rawInt === openValue
+    return {
+      isOpen,
+      label: isOpen ? 'Puerta abierta' : 'Puerta cerrada',
+      rawValue: rawInt,
+      openValue
+    }
+  }
+
+  return { isOpen: false, label: 'Puerta cerrada', rawValue: null, openValue }
 }
 
 export function calculateMagneticStats(readings) {
@@ -904,7 +954,8 @@ export function getReadingDetails(reading) {
     const mState = parseMagneticState(reading)
     eventState = mState.label
     badgeClass = mState.isOpen ? 'coral' : 'mint'
-    displayValue = mState.isOpen ? '1 (Abierta)' : '0 (Cerrada)'
+    const rawStr = mState.rawValue !== null ? String(mState.rawValue) : (mState.isOpen ? '1' : '0')
+    displayValue = `${rawStr} (${mState.isOpen ? 'Abierta' : 'Cerrada'})`
     displayUnit = '—'
   } else if (type === 'rc522') {
     sensorName = 'Lector RFID RC522'
